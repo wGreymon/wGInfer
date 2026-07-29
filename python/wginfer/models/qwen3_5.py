@@ -222,7 +222,6 @@ class Qwen3_5:
         self._validate_weight_index()
         self.runtime_meta = None
         self.runtime_model = None
-        self._shard_cache: dict[str, dict[str, torch.Tensor]] = {}
         self._runtime_api = RuntimeAPI(device)
         self._runtime_weights_loaded = False
         self._init_runtime_model()
@@ -347,12 +346,8 @@ class Qwen3_5:
         }
 
     def _load_shard(self, shard_name: str) -> dict[str, torch.Tensor]:
-        shard = self._shard_cache.get(shard_name)
-        if shard is None:
-            shard_path = self.model_path / shard_name
-            shard = safetensors_load_file(str(shard_path))
-            self._shard_cache[shard_name] = shard
-        return shard
+        shard_path = self.model_path / shard_name
+        return safetensors_load_file(str(shard_path))
 
     def _to_wginfer_tensor(self, host_tensor: torch.Tensor, dtype: DataType | None = None) -> Tensor:
         host_tensor = host_tensor.detach().cpu().contiguous()
@@ -540,6 +535,8 @@ class Qwen3_5:
                     continue
 
                 skipped += 1
+
+            del shard
 
         self._runtime_weights_loaded = True
         print(f"[wginfer] Qwen3.5 runtime weights ready. loaded={loaded}, skipped={skipped}")

@@ -115,6 +115,7 @@ private:
 
     std::vector<tensor_t> _full_k_cache;
     std::vector<tensor_t> _full_v_cache;
+    std::vector<size_t> _full_cache_capacity;
     std::vector<tensor_t> _linear_recurrent_state;
     std::vector<tensor_t> _linear_qkv_history_gpu;
     std::vector<size_t> _linear_qkv_history_rows;
@@ -138,6 +139,10 @@ private:
         size_t layer_idx) const;
 
     void appendToCache(tensor_t cache, tensor_t values, size_t start_pos) const;
+    void ensureFullAttentionCacheCapacity(
+        size_t layer_idx,
+        size_t required_rows,
+        size_t preserved_rows);
     tensor_t finalLogitsFromHidden(tensor_t hidden, size_t seqlen) const;
     tensor_t applyFullAttentionGate(tensor_t attn_flat, tensor_t gate, size_t seqlen) const;
     tensor_t runMLPBlock(tensor_t x, size_t layer_idx) const;

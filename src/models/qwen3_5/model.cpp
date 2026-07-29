@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace wginfer::models::qwen3_5 {
@@ -132,6 +133,7 @@ Model::Model(
       _cache_len(0),
       _full_k_cache(meta.nlayer),
       _full_v_cache(meta.nlayer),
+      _full_cache_capacity(meta.nlayer, 0),
       _linear_recurrent_state(meta.nlayer),
       _linear_qkv_history_gpu(meta.nlayer),
       _linear_qkv_history_rows(meta.nlayer, 0) {
@@ -424,6 +426,54 @@ void Model::appendToCache(tensor_t cache, tensor_t values, size_t start_pos) con
         (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2D);
 }
 
+void Model::ensureFullAttentionCacheCapacity(
+    size_t layer_idx,
+    size_t required_rows,
+    size_t preserved_rows) {
+    CHECK_ARGUMENT(layer_idx < _meta.nlayer, "ensureFullAttentionCacheCapacity: layer_idx out of range");
+    CHECK_ARGUMENT(required_rows <= _meta.maxseq, "ensureFullAttentionCacheCapacity: cache overflow");
+    CHECK_ARGUMENT(preserved_rows <= required_rows, "ensureFullAttentionCacheCapacity: invalid preserved rows");
+
+    const size_t old_capacity = _full_cache_capacity[layer_idx];
+    if (old_capacity >= required_rows) {
+        return;
+    }
+
+    size_t new_capacity = old_capacity == 0
+        ? std::min(_meta.maxseq, std::max<size_t>(required_rows, 64))
+        : old_capacity;
+    while (new_capacity < required_rows) {
+        const size_t doubled = new_capacity > _meta.maxseq / 2
+            ? _meta.maxseq
+            : new_capacity * 2;
+        CHECK_ARGUMENT(doubled > new_capacity, "ensureFullAttentionCacheCapacity: cannot grow cache");
+        new_capacity = doubled;
+    }
+
+    tensor_t new_k_cache = makeTensor({new_capacity, _meta.nkvh, _meta.dh}, _meta.dtype);
+    tensor_t new_v_cache = makeTensor({new_capacity, _meta.nkvh, _meta.dh}, _meta.dtype);
+
+    if (preserved_rows > 0) {
+        ASSERT(_full_k_cache[layer_idx] != nullptr && _full_v_cache[layer_idx] != nullptr,
+               "ensureFullAttentionCacheCapacity: missing source cache");
+        CHECK_ARGUMENT(preserved_rows <= old_capacity,
+                       "ensureFullAttentionCacheCapacity: preserved rows exceed old capacity");
+
+        const size_t row_bytes = _meta.nkvh * _meta.dh * new_k_cache->elementSize();
+        const size_t copy_bytes = preserved_rows * row_bytes;
+        wginfer::core::context().setDevice(_device_type, _device_id);
+        const WginferRuntimeAPI *api = wginfer::core::context().runtime().api();
+        const wginferMemcpyKind_t copy_kind =
+            (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2D;
+        api->memcpy_sync(new_k_cache->data(), _full_k_cache[layer_idx]->data(), copy_bytes, copy_kind);
+        api->memcpy_sync(new_v_cache->data(), _full_v_cache[layer_idx]->data(), copy_bytes, copy_kind);
+    }
+
+    _full_k_cache[layer_idx] = std::move(new_k_cache);
+    _full_v_cache[layer_idx] = std::move(new_v_cache);
+    _full_cache_capacity[layer_idx] = new_capacity;
+}
+
 LinearPreparedTensors Model::prepareLinearInputs(
     tensor_t mixed_qkv,
     tensor_t z,
@@ -705,10 +755,7 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x, size_t layer_idx, size_t s
     }
 
     // KV cache
-    if (!_full_k_cache[layer_idx]) {
-        _full_k_cache[layer_idx] = makeTensor({_meta.maxseq, _meta.nkvh, _meta.dh}, _meta.dtype);
-        _full_v_cache[layer_idx] = makeTensor({_meta.maxseq, _meta.nkvh, _meta.dh}, _meta.dtype);
-    }
+    ensureFullAttentionCacheCapacity(layer_idx, start_pos + seqlen, start_pos);
     appendToCache(_full_k_cache[layer_idx], k, start_pos);
     appendToCache(_full_v_cache[layer_idx], v, start_pos);
 
@@ -773,8 +820,7 @@ tensor_t Model::decodeFullAttentionLayer(tensor_t x, size_t layer_idx, size_t st
     }
 
     // KV cache
-    ASSERT(_full_k_cache[layer_idx] != nullptr && _full_v_cache[layer_idx] != nullptr,
-           "decodeFullAttentionLayer: missing full-attention cache");
+    ensureFullAttentionCacheCapacity(layer_idx, start_pos + 1, start_pos);
     appendToCache(_full_k_cache[layer_idx], k, start_pos);
     appendToCache(_full_v_cache[layer_idx], v, start_pos);
 
