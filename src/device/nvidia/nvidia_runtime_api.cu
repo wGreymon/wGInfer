@@ -25,6 +25,11 @@ void setDevice(int device_id) {
     cudaSetDevice(device_id);
 }
 
+int getDevice() {
+    int device_id = -1;
+    return cudaGetDevice(&device_id) == cudaSuccess ? device_id : -1;
+}
+
 void deviceSynchronize() {
     cudaDeviceSynchronize();
 }
@@ -108,6 +113,7 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &freeHost,
     &memcpySync,
     &memcpyAsync,
+    &getDevice,
 };
 
 } // namespace runtime_api

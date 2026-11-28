@@ -65,7 +65,8 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &mallocHost,
     &freeHost,
     &memcpySync,
-    &memcpyAsync};
+    &memcpyAsync,
+    []() { return 0; }};
 
 } // namespace runtime_api
 

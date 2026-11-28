@@ -38,6 +38,11 @@ void setDevice(int device_id) {
     mcSetDevice(device_id);
 }
 
+int getDevice() {
+    int device_id = -1;
+    return mcGetDevice(&device_id) == mcSuccess ? device_id : -1;
+}
+
 void deviceSynchronize() {
     mcDeviceSynchronize();
 }
@@ -106,6 +111,7 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &freeHost,
     &memcpySync,
     &memcpyAsync,
+    &getDevice,
 };
 
 } // namespace runtime_api

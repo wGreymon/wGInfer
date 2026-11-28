@@ -31,6 +31,7 @@ struct WginferRuntimeAPI {
     free_host_api free_host;
     memcpy_sync_api memcpy_sync;
     memcpy_async_api memcpy_async;
+    int (*get_device)();
 };
 
 namespace wginfer::device {
