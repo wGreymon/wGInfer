@@ -12,7 +12,8 @@ private:
     int _device_id;
 
     const WginferRuntimeAPI *_api;
-    MemoryAllocator *_allocator;      
+    std::shared_ptr<MemoryAllocator> _device_allocator;
+    std::shared_ptr<MemoryAllocator> _host_allocator;
 
     bool _is_active;
     wginferStream_t _stream;
@@ -43,7 +44,6 @@ public:
 
     storage_t allocateDeviceStorage(size_t size);
     storage_t allocateHostStorage(size_t size);
-    void freeStorage(Storage *storage);
 
     wginferStream_t stream() const;
     void synchronize() const;

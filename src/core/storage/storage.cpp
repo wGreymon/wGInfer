@@ -1,14 +1,14 @@
 #include "storage.hpp"
 
-#include "../runtime/runtime.hpp"
+#include "../allocator/allocator.hpp"
 
 namespace wginfer::core {
     
-Storage::Storage(std::byte *memory, size_t size, Runtime &runtime, bool is_host)
-    : _memory(memory), _size(size), _runtime(runtime), _is_host(is_host) {}
+Storage::Storage(const std::shared_ptr<MemoryAllocator> &allocator, size_t size)
+    : _allocator(allocator), _memory(_allocator->allocate(size)), _size(size) {}
 
 Storage::~Storage() {
-    _runtime.freeStorage(this);
+    _allocator->release(_memory);
 }
 
 std::byte *Storage::memory() const {
@@ -20,23 +20,15 @@ size_t Storage::size() const {
 }
 
 wginferDeviceType_t Storage::deviceType() const {
-    if (isHost()) {
-        return WGINFER_DEVICE_CPU;
-    } else {
-        return _runtime.deviceType();
-    }
+    return _allocator->deviceType();
 }
 
 int Storage::deviceId() const {
-    if (isHost()) {
-        return 0;
-    } else {
-        return _runtime.deviceId();
-    }
+    return _allocator->deviceId();
 }
 
 bool Storage::isHost() const {
-    return _is_host;
+    return _allocator->isHost();
 }
 
 } // namespace wginfer::core

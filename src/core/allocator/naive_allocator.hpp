@@ -6,7 +6,8 @@ namespace wginfer::core::allocators {
 
 class NaiveAllocator : public MemoryAllocator {
 public:
-    NaiveAllocator(const WginferRuntimeAPI *runtime_api);
+    NaiveAllocator(wginferDeviceType_t device_type, int device_id, AllocationKind kind)
+        : MemoryAllocator(device_type, device_id, kind) {}
     ~NaiveAllocator() = default;
     std::byte *allocate(size_t size) override;
     void release(std::byte *memory) override;

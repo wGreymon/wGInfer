@@ -9,15 +9,16 @@ namespace wginfer::core {
 
 class Storage {
 private:
+    std::shared_ptr<MemoryAllocator> _allocator;
     std::byte *_memory;
     size_t _size;
-    Runtime &_runtime;
-    bool _is_host;
-    Storage(std::byte *memory, size_t size, Runtime &runtime, bool is_host);
+    Storage(const std::shared_ptr<MemoryAllocator> &allocator, size_t size);
 
 public:
     friend class Runtime;
     ~Storage();
+    Storage(const Storage &) = delete;
+    Storage &operator=(const Storage &) = delete;
 
     std::byte *memory() const;
     size_t size() const;
@@ -26,4 +27,4 @@ public:
     bool isHost() const;
 };
 
-}; // namespace wginfer::core
+} // namespace wginfer::core

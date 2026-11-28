@@ -2,23 +2,23 @@
 
 #include "../../device/runtime_api.hpp"
 #include "../allocator/naive_allocator.hpp"
+#include "../storage/storage.hpp"
 
 namespace wginfer::core {
 
 Runtime::Runtime(wginferDeviceType_t device_type, int device_id)
     : _device_type(device_type), _device_id(device_id), _is_active(false) {
     _api = wginfer::device::getRuntimeAPI(_device_type);
+    _device_allocator = std::make_shared<allocators::NaiveAllocator>(device_type, device_id, AllocationKind::Device);
+    _host_allocator = std::make_shared<allocators::NaiveAllocator>(device_type, device_id, AllocationKind::Host);
     _activate();
     _stream = _api->create_stream();
-    _allocator = new allocators::NaiveAllocator(_api);
 }
 
 Runtime::~Runtime() {
     if (!_is_active) {
         std::cerr << "Mallicious destruction of inactive runtime." << std::endl;
     }
-    delete _allocator;
-    _allocator = nullptr;
     _api->destroy_stream(_stream);
     _api = nullptr;
 }
@@ -50,19 +50,11 @@ const WginferRuntimeAPI *Runtime::api() const {
 
 // 存储实例Storage在runtime中创建
 storage_t Runtime::allocateDeviceStorage(size_t size) {
-    return std::shared_ptr<Storage>(new Storage(_allocator->allocate(size), size, *this, false));
+    return storage_t(new Storage(_device_allocator, size));
 }
 
 storage_t Runtime::allocateHostStorage(size_t size) {
-    return std::shared_ptr<Storage>(new Storage((std::byte *)_api->malloc_host(size), size, *this, true));
-}
-
-void Runtime::freeStorage(Storage *storage) {
-    if (storage->isHost()) {
-        _api->free_host(storage->memory());
-    } else {
-        _allocator->release(storage->memory());
-    }
+    return storage_t(new Storage(_host_allocator, size));
 }
 
 wginferStream_t Runtime::stream() const {
