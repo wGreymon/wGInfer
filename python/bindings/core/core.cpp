@@ -105,22 +105,10 @@ void bind_ops(py::module_ &m) {
                     "Add on the tensors' device stream (0 selects the default). Keep buffers and stream alive until completion.")
         .def_static("argmax", &PyOps::argmax, py::arg("max_idx"), py::arg("max_val"), py::arg("vals"))
         .def_static("embedding", &PyOps::embedding, py::arg("out"), py::arg("index"), py::arg("weight"))
-        .def_static(
-            "linear",
-            [](const std::shared_ptr<PyTensor> &out,
-               const std::shared_ptr<PyTensor> &inp,
-               const std::shared_ptr<PyTensor> &weight,
-               py::object bias) {
-                std::shared_ptr<PyTensor> bias_tensor;
-                if (!bias.is_none()) {
-                    bias_tensor = bias.cast<std::shared_ptr<PyTensor>>();
-                }
-                PyOps::linear(out, inp, weight, bias_tensor);
-            },
-            py::arg("out"),
-            py::arg("inp"),
-            py::arg("weight"),
-            py::arg("bias") = py::none())
+        .def_static("linear", &PyOps::linear, py::arg("out"), py::arg("inp"), py::arg("weight"),
+                    py::arg("bias") = py::none(), py::arg("stream") = 0,
+                    "Run Linear on the tensors' device stream (0 selects the default). "
+                    "Keep buffers and stream alive until completion.")
         .def_static(
             "linear_attention",
             [](const std::shared_ptr<PyTensor> &out,

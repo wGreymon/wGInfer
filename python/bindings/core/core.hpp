@@ -92,7 +92,8 @@ public:
         const std::shared_ptr<PyTensor> &out,
         const std::shared_ptr<PyTensor> &inp,
         const std::shared_ptr<PyTensor> &weight,
-        const std::shared_ptr<PyTensor> &bias);
+        const std::shared_ptr<PyTensor> &bias,
+        std::uintptr_t stream);
     static void linear_attention(
         const std::shared_ptr<PyTensor> &out,
         const std::shared_ptr<PyTensor> &q,

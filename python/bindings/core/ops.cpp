@@ -41,12 +41,13 @@ void PyOps::linear(
     const std::shared_ptr<PyTensor> &out,
     const std::shared_ptr<PyTensor> &inp,
     const std::shared_ptr<PyTensor> &weight,
-    const std::shared_ptr<PyTensor> &bias) {
+    const std::shared_ptr<PyTensor> &bias,
+    std::uintptr_t stream) {
     wginfer::ops::linear(
         out->tensor(),
         inp->tensor(),
         weight->tensor(),
-        bias ? bias->tensor() : nullptr);
+        bias ? bias->tensor() : nullptr, reinterpret_cast<wginferStream_t>(stream));
 }
 
 void PyOps::linear_attention(

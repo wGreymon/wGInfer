@@ -1,5 +1,6 @@
 #include "linear_nvidia.cuh"
 
+#include "../../../device/blas_handle.hpp"
 #include "../../../utils.hpp"
 #include "../../../utils/gpu_utils.hpp"
 #include <cublas_v2.h>
@@ -20,14 +21,8 @@ inline void cublas_check(cublasStatus_t status, const char *msg) {
     }
 }
 
-inline cublasHandle_t get_cublas_handle() {
-    static thread_local cublasHandle_t handle = []() {
-        cublasHandle_t h = nullptr;
-        cublas_check(cublasCreate(&h), "cublasCreate failed");
-        return h;
-    }();
-    return handle;
-}
+using DeviceBlas = wginfer::device::BlasHandle<WGINFER_DEVICE_NVIDIA, cublasHandle_t, cudaStream_t,
+                                              cublasCreate, cublasSetStream, cublasDestroy>;
 
 template <typename T>
 __global__ void add_bias_rowwise_kernel(T *out, const T *bias, size_t M, size_t N) {
@@ -40,18 +35,18 @@ __global__ void add_bias_rowwise_kernel(T *out, const T *bias, size_t M, size_t 
 }
 
 template <typename T>
-inline void launch_add_bias(T *out, const T *bias, size_t M, size_t N) {
+inline void launch_add_bias(T *out, const T *bias, size_t M, size_t N, cudaStream_t stream) {
     if (bias == nullptr || M == 0 || N == 0) {
         return;
     }
     constexpr int block_size = 256;
     const int grid_size = static_cast<int>(CEIL(M * N, block_size));
-    add_bias_rowwise_kernel<<<grid_size, block_size>>>(out, bias, M, N);
+    add_bias_rowwise_kernel<<<grid_size, block_size, 0, stream>>>(out, bias, M, N);
 }
 
 inline void linear_cublas_f32(float *out, const float *in, const float *weight,
-                              const float *bias, size_t M, size_t N, size_t K) {
-    cublasHandle_t handle = get_cublas_handle();
+                              const float *bias, size_t M, size_t N, size_t K,
+                              cublasHandle_t handle, cudaStream_t stream) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
     // Row-major: out[M,N] = in[M,K] * weight[N,K]^T
@@ -61,12 +56,12 @@ inline void linear_cublas_f32(float *out, const float *in, const float *weight,
                              static_cast<int>(K), in, static_cast<int>(K), &beta, out,
                              static_cast<int>(N)),
                  "cublasSgemm failed");
-    launch_add_bias(out, bias, M, N);
+    launch_add_bias(out, bias, M, N, stream);
 }
 
 inline void linear_cublas_f16(half *out, const half *in, const half *weight,
-                              const half *bias, size_t M, size_t N, size_t K) {
-    cublasHandle_t handle = get_cublas_handle();
+                              const half *bias, size_t M, size_t N, size_t K,
+                              cublasHandle_t handle, cudaStream_t stream) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
     cublasStatus_t status = cublasGemmEx(
@@ -83,14 +78,13 @@ inline void linear_cublas_f16(half *out, const half *in, const half *weight,
             CUBLAS_GEMM_DEFAULT);
     }
     cublas_check(status, "cublasGemmEx f16 failed");
-    launch_add_bias(out, bias, M, N);
+    launch_add_bias(out, bias, M, N, stream);
 }
 
 inline void linear_cublas_bf16(__nv_bfloat16 *out, const __nv_bfloat16 *in,
                                const __nv_bfloat16 *weight,
                                const __nv_bfloat16 *bias, size_t M, size_t N,
-                               size_t K) {
-    cublasHandle_t handle = get_cublas_handle();
+                               size_t K, cublasHandle_t handle, cudaStream_t stream) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
     cublasStatus_t status = cublasGemmEx(
@@ -107,7 +101,7 @@ inline void linear_cublas_bf16(__nv_bfloat16 *out, const __nv_bfloat16 *in,
             CUBLAS_GEMM_DEFAULT);
     }
     cublas_check(status, "cublasGemmEx bf16 failed");
-    launch_add_bias(out, bias, M, N);
+    launch_add_bias(out, bias, M, N, stream);
 }
 
 // cpu_time:
@@ -1637,26 +1631,31 @@ __global__ void sgemm_v7_float32(float *__restrict__ out,
 namespace wginfer::ops::nvidia {
 void linear(std::byte *out, const std::byte *in, const std::byte *weight,
             const std::byte *bias, wginferDataType_t type, size_t M, size_t N,
-            size_t K) {
+            size_t K, int device_id, wginferStream_t stream) {
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    const auto handle = DeviceBlas::onDevice(device_id).forStream(cuda_stream);
+    if (!handle) {
+        throw std::runtime_error("Could not prepare a cuBLAS handle for the requested stream");
+    }
     switch (type) {
     case WGINFER_DTYPE_F32:
         linear_cublas_f32(reinterpret_cast<float *>(out),
                           reinterpret_cast<const float *>(in),
                           reinterpret_cast<const float *>(weight),
-                          reinterpret_cast<const float *>(bias), M, N, K);
+                          reinterpret_cast<const float *>(bias), M, N, K, handle, cuda_stream);
         break;
     case WGINFER_DTYPE_F16:
         linear_cublas_f16(reinterpret_cast<half *>(out),
                           reinterpret_cast<const half *>(in),
                           reinterpret_cast<const half *>(weight),
-                          reinterpret_cast<const half *>(bias), M, N, K);
+                          reinterpret_cast<const half *>(bias), M, N, K, handle, cuda_stream);
         break;
     case WGINFER_DTYPE_BF16:
         linear_cublas_bf16(reinterpret_cast<__nv_bfloat16 *>(out),
                            reinterpret_cast<const __nv_bfloat16 *>(in),
                            reinterpret_cast<const __nv_bfloat16 *>(weight),
                            reinterpret_cast<const __nv_bfloat16 *>(bias), M, N,
-                           K);
+                           K, handle, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(type);

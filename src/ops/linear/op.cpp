@@ -14,6 +14,11 @@
 
 namespace wginfer::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
+  linear(out, in, weight, bias, nullptr);
+}
+
+void linear(const tensor_t &out, const tensor_t &in, const tensor_t &weight,
+            const tensor_t &bias, wginferStream_t stream) {
   // 1. 参数校验
   CHECK_SAME_DEVICE(out, in, weight);
   if (bias != nullptr) {
@@ -58,14 +63,14 @@ void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias) {
     return nvidia::linear(out->data(), in->data(), weight->data(),
                           (bias != nullptr) ? bias->data() : nullptr,
                           out->dtype(), out->shape()[0], out->shape()[1],
-                          in->shape()[1]);
+                          in->shape()[1], out->deviceId(), stream);
 #endif
 #ifdef ENABLE_METAX_API
   case WGINFER_DEVICE_METAX:
     return metax::linear(out->data(), in->data(), weight->data(),
                          (bias != nullptr) ? bias->data() : nullptr,
                          out->dtype(), out->shape()[0], out->shape()[1],
-                         in->shape()[1]);
+                         in->shape()[1], out->deviceId(), stream);
 #endif
   default:
     EXCEPTION_UNSUPPORTED_DEVICE;

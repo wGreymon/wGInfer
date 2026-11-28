@@ -13,6 +13,6 @@ void linear(std::byte *out,
             wginferDataType_t type,
             size_t M,
             size_t N,
-            size_t K);
+            size_t K, int device_id, wginferStream_t stream);
 
 } // namespace wginfer::ops::metax

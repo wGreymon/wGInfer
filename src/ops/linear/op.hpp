@@ -9,4 +9,7 @@
 // out/Y: 形状[M, N]
 namespace wginfer::ops {
 void linear(tensor_t out, tensor_t in, tensor_t weight, tensor_t bias = nullptr);
+// Borrow the tensors and their device's stream until the operation completes.
+void linear(const tensor_t &out, const tensor_t &in, const tensor_t &weight,
+            const tensor_t &bias, wginferStream_t stream);
 }
