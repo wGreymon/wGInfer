@@ -12,6 +12,7 @@ struct TensorMeta {
     wginferDataType_t dtype;
     std::vector<size_t> shape;
     std::vector<ptrdiff_t> strides; // 以元素为单位，计算每个维度上元素的偏移量
+    size_t numel;
 };
 
 // 逻辑上组织张量：shape、strides、offset
@@ -55,6 +56,7 @@ public:
     // Meta Transform
     tensor_t permute(const std::vector<size_t> &order) const;
     tensor_t slice(size_t dim, size_t start, size_t end) const;
+    // Share storage and offset for a contiguous source. Other layouts return nullptr.
     tensor_t view(const std::vector<size_t> &shape) const;
 
     // Load data from host memory

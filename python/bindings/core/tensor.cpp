@@ -98,12 +98,11 @@ size_t PyTensor::numel() const {
 }
 
 std::shared_ptr<PyTensor> PyTensor::view(py::args args) const {
-    std::vector<size_t> shape_vec;
-    shape_vec.reserve(args.size());
-    for (const auto &item : args) {
-        shape_vec.push_back(py::cast<size_t>(item));
+    auto result = tensor_->view(parse_sizes(args));
+    if (!result) {
+        throw std::runtime_error("view requires a contiguous source tensor");
     }
-    return std::make_shared<PyTensor>(tensor_->view(shape_vec));
+    return std::make_shared<PyTensor>(std::move(result));
 }
 
 std::shared_ptr<PyTensor> PyTensor::permute(py::args args) const {

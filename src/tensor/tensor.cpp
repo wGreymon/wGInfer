@@ -4,14 +4,36 @@
 
 #include <cstddef>
 #include <cstring>
-#include <iterator>
-#include <numeric>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <iostream>
 
 namespace wginfer {
+
+namespace {
+size_t checkedProduct(size_t lhs, size_t rhs, const char *error) {
+    if (rhs != 0 && lhs > std::numeric_limits<size_t>::max() / rhs) {
+        throw std::overflow_error(error);
+    }
+    return lhs * rhs;
+}
+
+TensorMeta contiguousMeta(const std::vector<size_t> &shape, wginferDataType_t dtype) {
+    TensorMeta meta{dtype, shape, std::vector<ptrdiff_t>(shape.size()), 1};
+    for (size_t i = shape.size(); i > 0; --i) {
+        if (meta.numel > static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max())) {
+            throw std::overflow_error("Tensor stride exceeds ptrdiff_t");
+        }
+        meta.strides[i - 1] = static_cast<ptrdiff_t>(meta.numel);
+        meta.numel = checkedProduct(meta.numel, shape[i - 1], "Tensor element count exceeds size_t");
+    }
+    return meta;
+}
+} // namespace
 
 Tensor::Tensor(TensorMeta meta, core::storage_t storage, size_t offset)
     : _meta(std::move(meta)), _storage(std::move(storage)), _offset(offset) {}
@@ -43,36 +65,27 @@ tensor_t Tensor::create(const std::vector<size_t> &shape,
                         wginferDataType_t dtype,
                         wginferDeviceType_t device_type,
                         int device) {
-    size_t ndim_ = shape.size();
-    std::vector<ptrdiff_t> strides(ndim_);
-    size_t stride = 1;
-    for (size_t i = 1; i <= ndim_; i++) {
-        strides[ndim_ - i] = stride;
-        stride *= shape[ndim_ - i];
-    }
-
-    TensorMeta meta{dtype, shape, strides};
-    size_t total_elems = stride;
-    size_t dtype_size = utils::dsize(dtype);
+    auto meta = contiguousMeta(shape, dtype);
+    const size_t bytes = checkedProduct(meta.numel, utils::dsize(dtype), "Tensor byte size exceeds size_t");
+    core::storage_t storage;
 
     // 针对cpu的性能优化：
     // 如果需要创建CPU上的tensor，但是当前的runtime是GPU，不需要切换到CPU_runtime，
     // 因为GPU_API也提供hostMalloc
     if (device_type == WGINFER_DEVICE_CPU && core::context().runtime().deviceType() != WGINFER_DEVICE_CPU) {
-        auto storage = core::context().runtime().allocateHostStorage(total_elems * dtype_size);
-        return std::shared_ptr<Tensor>(new Tensor(meta, storage));
+        storage = core::context().runtime().allocateHostStorage(bytes);
     } else {
         core::context().setDevice(device_type, device);
-        auto storage = core::context().runtime().allocateDeviceStorage(total_elems * dtype_size);
-        return std::shared_ptr<Tensor>(new Tensor(meta, storage));
+        storage = core::context().runtime().allocateDeviceStorage(bytes);
     }
+    return tensor_t(new Tensor(std::move(meta), std::move(storage)));
 }
 
 tensor_t Tensor::fromStorage(core::storage_t storage, size_t numel, wginferDataType_t dtype) {
     if (!storage || numel > storage->size() / utils::dsize(dtype)) {
         throw std::invalid_argument("Tensor exceeds storage capacity");
     }
-    return tensor_t(new Tensor({dtype, {numel}, {1}}, std::move(storage)));
+    return tensor_t(new Tensor({dtype, {numel}, {1}, numel}, std::move(storage)));
 }
 
 std::byte *Tensor::data() {
@@ -108,7 +121,7 @@ int Tensor::deviceId() const {
 }
 
 size_t Tensor::numel() const {
-    return std::accumulate(_meta.shape.begin(), _meta.shape.end(), size_t(1), std::multiplies<size_t>());
+    return _meta.numel;
 }
 
 size_t Tensor::elementSize() const {
@@ -205,29 +218,18 @@ void Tensor::debug() const {
 // 连续：指元素在内存中排布方式与tensor按行优先展开的顺序一致
 // 判断公式：stride[i] = stride[i+1] * shape[i+1]
 bool Tensor::isContiguous() const {
-    const auto& tensor_shape = shape();
-    const auto& tensor_strides = strides();
-    const size_t& tensor_ndim = ndim();
-
-    // 标量总是连续的
-    if (tensor_ndim == 0) {
+    if (numel() == 0) {
         return true;
     }
 
-    // size_t dtype_size = elementSize(); ×
-    // pytorch中以元素数量为单位，而不是字节
-    // 一维张量的步长必须为1
-    if (tensor_ndim == 1) {
-        return tensor_strides[0] == 1;
-    }
-    ptrdiff_t expected_stride = 1;
-
-    // 从后往前检查(逐步升维)
-    for (ptrdiff_t i = static_cast<ptrdiff_t>(tensor_ndim) - 1; i >= 0; i--) {
-        if (tensor_strides[i] != expected_stride) {
+    size_t expected_stride = 1;
+    for (size_t i = ndim(); i > 0; --i) {
+        const size_t extent = shape()[i - 1];
+        // Axes of length one never advance the data pointer.
+        if (extent != 1 && static_cast<size_t>(strides()[i - 1]) != expected_stride) {
             return false;
         }
-        expected_stride *= tensor_shape[i];
+        expected_stride *= extent;
     }
     return true;
 }
@@ -253,7 +255,7 @@ tensor_t Tensor::permute(const std::vector<size_t> &order) const {
     }
 
     // 不需要复制为新的数据，所以storage不用改变
-    return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, _offset));
+    return tensor_t(new Tensor(std::move(new_meta), _storage, _offset));
 }
 
 // view:改变张量的形状，不复制数据
@@ -261,31 +263,12 @@ tensor_t Tensor::permute(const std::vector<size_t> &order) const {
 // 连续型数据张量：直接重塑meta即可
 // TODO: 非连续情况
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
-    // 检查元素总数
-    size_t new_numel = 1;
-    for (auto num : shape) {
-        new_numel *= num;
+    auto meta = contiguousMeta(shape, dtype());
+    CHECK_ARGUMENT(meta.numel == numel(), "view must preserve the element count");
+    if (!isContiguous()) {
+        return nullptr;
     }
-    CHECK_ARGUMENT(new_numel == numel(), "view size match");
-
-    // 如果张量是连续的，直接重塑即可
-    if (isContiguous()) {
-        TensorMeta new_meta = _meta;
-        new_meta.shape = shape;
-
-        // 计算新的 strides（从后往前）
-        new_meta.strides.resize(shape.size());
-        ptrdiff_t stride = 1;
-        for (int i = static_cast<int>(shape.size()) - 1; i >= 0; i--) {
-            new_meta.strides[i] = stride;
-            stride *= static_cast<ptrdiff_t>(shape[i]);
-        }
-
-        return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, _offset));
-    }
-
-    // 非连续张量暂时不支持
-    return nullptr;
+    return tensor_t(new Tensor(std::move(meta), _storage, _offset));
 }
 
 // 切片：返回原数组的某个部分
@@ -302,15 +285,22 @@ tensor_t Tensor::slice(size_t dim, size_t start, size_t end) const {
     // 2. 创建新的meta
     wginfer::TensorMeta new_meta = _meta;
     new_meta.shape[dim] = end - start;
+    new_meta.numel = (numel() / shape()[dim]) * (end - start);
 
     // 3. 计算offset
     // strides以元素为单位，计算每个维度上元素的偏移量；offset以字节为单位，记录该张量在storage中的起始位置
-    size_t new_offset = _offset + start * strides()[dim] * elementSize();
+    size_t new_offset = _offset;
+    if (new_meta.numel != 0) {
+        new_offset += start * strides()[dim] * elementSize();
+    }
 
-    return std::shared_ptr<Tensor>(new Tensor(new_meta, _storage, new_offset));
+    return tensor_t(new Tensor(std::move(new_meta), _storage, new_offset));
 }
 
 void Tensor::load(const void *src) {
+    if (numel() == 0) {
+        return;
+    }
     CHECK_ARGUMENT(src != nullptr, "src must not be null");
     CHECK_ARGUMENT(isContiguous(), "load only supports contiguous tensors");
 
