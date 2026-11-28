@@ -21,7 +21,6 @@ Context::Context() {
         for (int device_id = 0; device_id < device_count; device_id++) {
             if (_current_runtime == nullptr) {
                 auto runtime = new Runtime(device_type, device_id);
-                runtime->_activate();
                 runtimes_[device_id] = runtime;
                 _current_runtime = runtime;
             }
@@ -59,8 +58,9 @@ void Context::setDevice(wginferDeviceType_t device_type, int device_id) {
         }
         if (runtimes[device_id] == nullptr) {
             runtimes[device_id] = new Runtime(device_type, device_id);
+        } else {
+            runtimes[device_id]->_activate();
         }
-        runtimes[device_id]->_activate();
         _current_runtime = runtimes[device_id];
     }
 }

@@ -8,6 +8,7 @@ namespace wginfer::core {
 Runtime::Runtime(wginferDeviceType_t device_type, int device_id)
     : _device_type(device_type), _device_id(device_id), _is_active(false) {
     _api = wginfer::device::getRuntimeAPI(_device_type);
+    _activate();
     _stream = _api->create_stream();
     _allocator = new allocators::NaiveAllocator(_api);
 }
