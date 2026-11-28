@@ -54,10 +54,46 @@ def test_memcpy(api, size_bytes: int):
     torch.testing.assert_close(a, b)
 
 
+def test_stream_synchronize(device_name: str = "cpu"):
+    api = RuntimeAPI(wginfer_device(device_name))
+    if api.get_device_count() == 0:
+        return
+    if device_name == "cpu":
+        # CPU copies complete inline and use the null stream.
+        source = torch.tensor([17])
+        result = torch.zeros_like(source)
+        api.memcpy_async(result.data_ptr(), source.data_ptr(), source.element_size(), MemcpyKind.H2H, 0)
+        api.stream_synchronize(0)
+        assert result.item() == 17
+        return
+
+    with torch.cuda.device(0):
+        source = torch.tensor([17], device=torch_device(device_name))
+        result = torch.empty_like(source, device="cpu", pin_memory=True)
+        torch.cuda.synchronize()
+        for stream in (torch.cuda.default_stream(), torch.cuda.Stream()):
+            result.zero_()
+            done = torch.cuda.Event()
+            try:
+                with torch.cuda.stream(stream):
+                    if device_name == "nvidia":
+                        # Keep work pending long enough to detect an early return.
+                        torch.cuda._sleep(25_000_000)
+                    api.memcpy_async(result.data_ptr(), source.data_ptr(), source.element_size(),
+                                     MemcpyKind.D2H, stream.cuda_stream)
+                    done.record(stream)
+                api.stream_synchronize(stream.cuda_stream)
+                assert done.query(), "stream_synchronize returned with pending work"
+                assert result.item() == 17
+            finally:
+                stream.synchronize()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia", "metax"], type=str)
     args = parser.parse_args()
     test_basic_runtime_api(args.device)
+    test_stream_synchronize(args.device)
     
     print("\033[92mTest passed!\033[0m\n")

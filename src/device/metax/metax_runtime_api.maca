@@ -5,6 +5,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace wginfer::device::metax {
 
@@ -63,8 +65,9 @@ void destroyStream(wginferStream_t stream) {
 }
 
 void streamSynchronize(wginferStream_t stream) {
-    if (stream) {
-        mcStreamSynchronize(reinterpret_cast<mcStream_t>(stream));
+    const auto status = mcStreamSynchronize(reinterpret_cast<mcStream_t>(stream));
+    if (status != mcSuccess) {
+        throw std::runtime_error("mcStreamSynchronize failed with error " + std::to_string(status));
     }
 }
 

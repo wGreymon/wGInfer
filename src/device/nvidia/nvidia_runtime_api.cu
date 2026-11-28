@@ -1,4 +1,5 @@
 #include "../runtime_api.hpp"
+#include "../../utils/gpu_utils.hpp"
 #include "wginfer.h"
 
 #include <cuda_runtime.h>
@@ -47,9 +48,7 @@ void destroyStream(wginferStream_t stream) {
 }
 
 void streamSynchronize(wginferStream_t stream) {
-    if (stream) {
-        cudaStreamSynchronize((cudaStream_t)stream);
-    }
+    CUDA_CHECK(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
 }
 
 void *mallocDevice(size_t size) {

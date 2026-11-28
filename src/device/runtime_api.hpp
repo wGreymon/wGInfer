@@ -10,6 +10,7 @@ typedef void (*set_device_api)(int);
 typedef void (*device_synchronize_api)();
 typedef wginferStream_t (*create_stream_api)();
 typedef void (*destroy_stream_api)(wginferStream_t);
+// A null handle selects the backend's default stream, as in memcpy_async.
 typedef void (*stream_synchronize_api)(wginferStream_t);
 typedef void *(*malloc_device_api)(size_t);
 typedef void (*free_device_api)(void *);
