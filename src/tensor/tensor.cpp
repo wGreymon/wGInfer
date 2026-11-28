@@ -68,6 +68,13 @@ tensor_t Tensor::create(const std::vector<size_t> &shape,
     }
 }
 
+tensor_t Tensor::fromStorage(core::storage_t storage, size_t numel, wginferDataType_t dtype) {
+    if (!storage || numel > storage->size() / utils::dsize(dtype)) {
+        throw std::invalid_argument("Tensor exceeds storage capacity");
+    }
+    return tensor_t(new Tensor({dtype, {numel}, {1}}, std::move(storage)));
+}
+
 std::byte *Tensor::data() {
     return _storage->memory() + _offset;
 }

@@ -30,6 +30,9 @@ public:
         wginferDeviceType_t device_type = WGINFER_DEVICE_CPU,
         int device = 0);
 
+    // Contiguous prefix of an existing allocation, retaining its ownership.
+    static tensor_t fromStorage(core::storage_t storage, size_t numel, wginferDataType_t dtype);
+
     ~Tensor() = default;
     
     // Info

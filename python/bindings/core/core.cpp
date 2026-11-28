@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "core/workspace/storage_workspace.hpp"
 
 #include <pybind11/stl.h>
 
@@ -40,6 +41,24 @@ void bind_enums(py::module_ &m) {
         .value("H2D", WGINFER_MEMCPY_H2D)
         .value("D2H", WGINFER_MEMCPY_D2H)
         .value("D2D", WGINFER_MEMCPY_D2D);
+}
+
+void bind_workspace(py::module_ &m) {
+    py::class_<core::StorageWorkspace>(m, "StorageWorkspace")
+        .def(py::init([](size_t capacity, wginferDeviceType_t device, int device_id) {
+            auto &ctx = core::context();
+            ctx.setDevice(device, device_id);
+            return std::make_unique<core::StorageWorkspace>(ctx.runtime(), capacity);
+        }), py::arg("capacity"), py::arg("device") = WGINFER_DEVICE_CPU, py::arg("device_id") = 0,
+            "Reserve a single temporary device buffer of capacity bytes.")
+        .def("acquire", [](core::StorageWorkspace &workspace, size_t numel, wginferDataType_t dtype,
+                           std::uintptr_t stream) {
+            return std::make_shared<PyTensor>(Tensor::fromStorage(
+                workspace.acquire(reinterpret_cast<wginferStream_t>(stream)), numel, dtype));
+        }, py::arg("numel"), py::arg("dtype") = WGINFER_DTYPE_BYTE, py::arg("stream") = 0,
+            "Borrow a flat tensor. Submit all uses on this stream and keep the stream alive "
+            "until the tensor and its last view are released. For a per-thread stream, "
+            "release the last view on the submitting thread.");
 }
 
 void bind_runtime(py::module_ &m) {
@@ -182,6 +201,7 @@ void bind_core(py::module_ &m) {
     bind_enums(m);
     bind_runtime(m);
     bind_tensor(m);
+    bind_workspace(m);
     bind_ops(m);
 }
 

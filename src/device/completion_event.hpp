@@ -13,6 +13,9 @@ public:
     CompletionEvent &operator=(const CompletionEvent &) = delete;
 
     bool query() const;
+    // Reuse the native event on its device. Previously enqueued waits keep
+    // their original snapshot. The owner must serialize new records and waits.
+    void record(wginferStream_t stream);
     // Order later work on a stream of the event's device after the snapshot.
     // A null stream selects that device's default stream.
     void wait(wginferStream_t stream) const;
