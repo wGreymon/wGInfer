@@ -25,6 +25,8 @@ public:
     wginferDeviceType_t deviceType() const;
     int deviceId() const;
     bool isHost() const;
+    // Independent allocation on the same device and allocator.
+    storage_t allocateLike(size_t bytes) const;
 };
 
 } // namespace wginfer::core

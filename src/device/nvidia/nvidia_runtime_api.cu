@@ -53,7 +53,11 @@ void streamSynchronize(wginferStream_t stream) {
 
 void *mallocDevice(size_t size) {
     void *p = nullptr;
-    cudaMalloc(&p, size);
+    const auto status = cudaMalloc(&p, size);
+    if (status == cudaErrorMemoryAllocation && cudaPeekAtLastError() == status) {
+        // The allocator reports OOM via nullptr. Keep it out of the next kernel's launch check.
+        (void)cudaGetLastError();
+    }
     return p;
 }
 

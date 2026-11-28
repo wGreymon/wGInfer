@@ -8,6 +8,7 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace wginfer::core {
 
@@ -51,10 +52,15 @@ StorageWorkspace::StorageWorkspace(Runtime &runtime, size_t capacity)
     : _state(std::make_shared<State>(runtime, capacity)) {}
 
 size_t StorageWorkspace::capacity() const {
+    std::lock_guard lock(_state->mutex);
     return _state->storage->size();
 }
 
 storage_t StorageWorkspace::acquire(wginferStream_t stream) {
+    return acquireAtLeast(0, stream);
+}
+
+storage_t StorageWorkspace::acquireAtLeast(size_t min_bytes, wginferStream_t stream) {
     std::lock_guard lock(_state->mutex);
     if (_state->return_error) {
         std::rethrow_exception(_state->return_error);
@@ -62,10 +68,19 @@ storage_t StorageWorkspace::acquire(wginferStream_t stream) {
     if (_state->borrowed) {
         throw std::logic_error("Workspace storage still has live borrowers");
     }
-    if (_state->last_use) {
+    storage_t replacement;
+    if (min_bytes > _state->storage->size()) {
+        replacement = _state->storage->allocateLike(min_bytes);
+        if (_state->last_use) {
+            _state->last_use->synchronize();
+        }
+    } else if (_state->last_use) {
         _state->last_use->wait(stream);
     }
     auto borrow = std::make_shared<Borrow>(_state, stream);
+    if (replacement) {
+        _state->storage = std::move(replacement);
+    }
     _state->borrowed = true;
     // Tensor views share the borrow's lifetime while pointing at the same Storage.
     return storage_t(borrow, _state->storage.get());

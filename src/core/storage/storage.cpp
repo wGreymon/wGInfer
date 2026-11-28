@@ -5,10 +5,12 @@
 namespace wginfer::core {
     
 Storage::Storage(const std::shared_ptr<MemoryAllocator> &allocator, size_t size)
-    : _allocator(allocator), _memory(_allocator->allocate(size)), _size(size) {}
+    : _allocator(allocator), _memory(size ? _allocator->allocate(size) : nullptr), _size(size) {}
 
 Storage::~Storage() {
-    _allocator->release(_memory);
+    if (_memory) {
+        _allocator->release(_memory);
+    }
 }
 
 std::byte *Storage::memory() const {
@@ -29,6 +31,10 @@ int Storage::deviceId() const {
 
 bool Storage::isHost() const {
     return _allocator->isHost();
+}
+
+storage_t Storage::allocateLike(size_t bytes) const {
+    return storage_t(new Storage(_allocator, bytes));
 }
 
 } // namespace wginfer::core

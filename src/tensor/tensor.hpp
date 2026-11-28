@@ -33,6 +33,8 @@ public:
 
     // Contiguous prefix of an existing allocation, retaining its ownership.
     static tensor_t fromStorage(core::storage_t storage, size_t numel, wginferDataType_t dtype);
+    static tensor_t fromWorkspace(core::StorageWorkspace &workspace, const std::vector<size_t> &shape,
+                                  wginferDataType_t dtype, wginferStream_t stream = nullptr);
 
     ~Tensor() = default;
     

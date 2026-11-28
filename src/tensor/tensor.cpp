@@ -88,6 +88,14 @@ tensor_t Tensor::fromStorage(core::storage_t storage, size_t numel, wginferDataT
     return tensor_t(new Tensor({dtype, {numel}, {1}, numel}, std::move(storage)));
 }
 
+tensor_t Tensor::fromWorkspace(core::StorageWorkspace &workspace, const std::vector<size_t> &shape,
+                               wginferDataType_t dtype, wginferStream_t stream) {
+    auto meta = contiguousMeta(shape, dtype);
+    const size_t bytes = checkedProduct(meta.numel, utils::dsize(dtype), "Tensor byte size exceeds size_t");
+    auto storage = workspace.acquireAtLeast(bytes, stream);
+    return tensor_t(new Tensor(std::move(meta), std::move(storage)));
+}
+
 std::byte *Tensor::data() {
     return _storage->memory() + _offset;
 }

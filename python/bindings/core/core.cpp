@@ -49,8 +49,18 @@ void bind_workspace(py::module_ &m) {
             auto &ctx = core::context();
             ctx.setDevice(device, device_id);
             return std::make_unique<core::StorageWorkspace>(ctx.runtime(), capacity);
-        }), py::arg("capacity"), py::arg("device") = WGINFER_DEVICE_CPU, py::arg("device_id") = 0,
-            "Reserve a single temporary device buffer of capacity bytes.")
+        }), py::arg("capacity") = 0, py::arg("device") = WGINFER_DEVICE_CPU, py::arg("device_id") = 0,
+            "Reserve an initial capacity in bytes for temporary tensors.")
+        .def_property_readonly("capacity", &core::StorageWorkspace::capacity, "Currently reserved bytes.")
+        .def("acquire_tensor", [](core::StorageWorkspace &workspace, const std::vector<size_t> &shape,
+                                  wginferDataType_t dtype, std::uintptr_t stream) {
+            return std::make_shared<PyTensor>(Tensor::fromWorkspace(
+                workspace, shape, dtype, reinterpret_cast<wginferStream_t>(stream)));
+        }, py::arg("shape"), py::arg("dtype") = WGINFER_DTYPE_BYTE, py::arg("stream") = 0,
+            py::call_guard<py::gil_scoped_release>(),
+            "Borrow a contiguous tensor, growing the buffer if needed. Growth discards prior contents. "
+            "Use the tensor on the supplied stream and keep that stream alive through the last view. "
+            "For a per-thread stream, release the last view on the submitting thread.")
         .def("acquire", [](core::StorageWorkspace &workspace, size_t numel, wginferDataType_t dtype,
                            std::uintptr_t stream) {
             return std::make_shared<PyTensor>(Tensor::fromStorage(
