@@ -36,31 +36,32 @@ __global__ void add_bf16_kernel(__maca_bfloat16 *c,
 
 namespace wginfer::ops::metax {
 
-void add(void *c, const void *a, const void *b, wginferDataType_t type, size_t numel) {
+void add(void *c, const void *a, const void *b, wginferDataType_t type, size_t numel, wginferStream_t stream) {
     if (numel == 0) {
         return;
     }
 
     const dim3 block(256);
     const dim3 grid((numel + block.x - 1) / block.x);
+    const auto mc_stream = reinterpret_cast<mcStream_t>(stream);
 
     switch (type) {
     case WGINFER_DTYPE_F32:
-        add_f32_kernel<<<grid, block>>>(
+        add_f32_kernel<<<grid, block, 0, mc_stream>>>(
             reinterpret_cast<float *>(c),
             reinterpret_cast<const float *>(a),
             reinterpret_cast<const float *>(b),
             numel);
         break;
     case WGINFER_DTYPE_F16:
-        add_f16_kernel<<<grid, block>>>(
+        add_f16_kernel<<<grid, block, 0, mc_stream>>>(
             reinterpret_cast<__half *>(c),
             reinterpret_cast<const __half *>(a),
             reinterpret_cast<const __half *>(b),
             numel);
         break;
     case WGINFER_DTYPE_BF16:
-        add_bf16_kernel<<<grid, block>>>(
+        add_bf16_kernel<<<grid, block, 0, mc_stream>>>(
             reinterpret_cast<__maca_bfloat16 *>(c),
             reinterpret_cast<const __maca_bfloat16 *>(a),
             reinterpret_cast<const __maca_bfloat16 *>(b),

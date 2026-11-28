@@ -18,8 +18,9 @@ namespace wginfer::pybind {
 void PyOps::add(
     const std::shared_ptr<PyTensor> &c,
     const std::shared_ptr<PyTensor> &a,
-    const std::shared_ptr<PyTensor> &b) {
-    wginfer::ops::add(c->tensor(), a->tensor(), b->tensor());
+    const std::shared_ptr<PyTensor> &b,
+    std::uintptr_t stream) {
+    wginfer::ops::add(c->tensor(), a->tensor(), b->tensor(), reinterpret_cast<wginferStream_t>(stream));
 }
 
 void PyOps::argmax(

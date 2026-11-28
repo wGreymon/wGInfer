@@ -78,7 +78,8 @@ public:
     static void add(
         const std::shared_ptr<PyTensor> &c,
         const std::shared_ptr<PyTensor> &a,
-        const std::shared_ptr<PyTensor> &b);
+        const std::shared_ptr<PyTensor> &b,
+        std::uintptr_t stream);
     static void argmax(
         const std::shared_ptr<PyTensor> &max_idx,
         const std::shared_ptr<PyTensor> &max_val,

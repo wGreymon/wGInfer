@@ -62,7 +62,8 @@ void config_launch(dim3 &block, dim3 &grid, wginferDataType_t type, size_t numel
 }
 
 namespace wginfer::ops::nvidia {
-void add(std::byte *c, const std::byte *a, const std::byte *b, wginferDataType_t type, size_t numel) {
+void add(std::byte *c, const std::byte *a, const std::byte *b, wginferDataType_t type,
+         size_t numel, wginferStream_t stream) {
     if (numel == 0) {
         return;
     }
@@ -70,21 +71,21 @@ void add(std::byte *c, const std::byte *a, const std::byte *b, wginferDataType_t
     dim3 block{0};
     dim3 grid{0};
     config_launch(block, grid, type, numel);
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
 
     switch (type) {
     case WGINFER_DTYPE_F32:
-        add_f32_kernel<<<grid, block>>>(reinterpret_cast<float *>(c), reinterpret_cast<const float *>(a),
-                                        reinterpret_cast<const float *>(b), numel);
+        add_f32_kernel<<<grid, block, 0, cuda_stream>>>(
+            reinterpret_cast<float *>(c), reinterpret_cast<const float *>(a), reinterpret_cast<const float *>(b), numel);
         break;
     case WGINFER_DTYPE_F16:
-        add_f16_kernel<<<grid, block>>>(reinterpret_cast<half *>(c),
-                                        reinterpret_cast<const half *>(a),
-                                        reinterpret_cast<const half *>(b), numel);
+        add_f16_kernel<<<grid, block, 0, cuda_stream>>>(
+            reinterpret_cast<half *>(c), reinterpret_cast<const half *>(a), reinterpret_cast<const half *>(b), numel);
         break;
     case WGINFER_DTYPE_BF16:
-        add_bf16_kernel<<<grid, block>>>(reinterpret_cast<__nv_bfloat16 *>(c),
-                                         reinterpret_cast<const __nv_bfloat16 *>(a),
-                                         reinterpret_cast<const __nv_bfloat16 *>(b), numel);
+        add_bf16_kernel<<<grid, block, 0, cuda_stream>>>(
+            reinterpret_cast<__nv_bfloat16 *>(c), reinterpret_cast<const __nv_bfloat16 *>(a),
+            reinterpret_cast<const __nv_bfloat16 *>(b), numel);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(type);

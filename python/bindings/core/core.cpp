@@ -101,7 +101,8 @@ void bind_tensor(py::module_ &m) {
 
 void bind_ops(py::module_ &m) {
     py::class_<PyOps>(m, "Ops")
-        .def_static("add", &PyOps::add, py::arg("c"), py::arg("a"), py::arg("b"))
+        .def_static("add", &PyOps::add, py::arg("c"), py::arg("a"), py::arg("b"), py::arg("stream") = 0,
+                    "Add on the tensors' device stream (0 selects the default). Keep buffers and stream alive until completion.")
         .def_static("argmax", &PyOps::argmax, py::arg("max_idx"), py::arg("max_val"), py::arg("vals"))
         .def_static("embedding", &PyOps::embedding, py::arg("out"), py::arg("index"), py::arg("weight"))
         .def_static(
