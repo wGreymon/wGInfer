@@ -360,11 +360,10 @@ tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
     }
 
     // RMSNorm and all its consumers use the default stream throughout this forward.
-    const size_t norm_bytes = _x->numel() * _x->elementSize();
-    if (!_norm_workspace || _norm_workspace->capacity() < norm_bytes) {
-        _norm_workspace = std::make_shared<core::StorageWorkspace>(core::context().runtime(), norm_bytes);
+    if (!_norm_workspace) {
+        _norm_workspace = std::make_shared<core::StorageWorkspace>(core::context().runtime());
     }
-    const auto x_norm = Tensor::fromStorage(_norm_workspace->acquire(), _x->numel(), _x->dtype())->view(_x->shape());
+    const auto x_norm = Tensor::fromWorkspace(*_norm_workspace, _x->shape(), _x->dtype());
 
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
