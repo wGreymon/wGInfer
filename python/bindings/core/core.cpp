@@ -64,6 +64,8 @@ void bind_workspace(py::module_ &m) {
 void bind_runtime(py::module_ &m) {
     py::class_<device::CompletionEvent>(m, "CompletionEvent")
         .def("query", &device::CompletionEvent::query, "Check whether the recorded work has completed.")
+        .def("synchronize", &device::CompletionEvent::synchronize, py::call_guard<py::gil_scoped_release>(),
+             "Wait on the host for the recorded work to finish.")
         .def("wait", [](const device::CompletionEvent &event, std::uintptr_t stream) {
             event.wait(reinterpret_cast<wginferStream_t>(stream));
         }, py::arg("stream") = 0, "Enqueue a wait on a stream of the recording device.");

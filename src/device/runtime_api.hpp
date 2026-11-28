@@ -38,6 +38,7 @@ struct WginferRuntimeAPI {
     bool (*query_event)(wginferEvent_t);
     void (*stream_wait_event)(wginferStream_t, wginferEvent_t);
     void (*destroy_event)(wginferEvent_t);
+    void (*synchronize_event)(wginferEvent_t);
 };
 
 namespace wginfer::device {

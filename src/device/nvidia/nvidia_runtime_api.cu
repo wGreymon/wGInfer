@@ -134,6 +134,10 @@ void destroyEvent(wginferEvent_t event) {
     cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event));
 }
 
+void synchronizeEvent(wginferEvent_t event) {
+    CUDA_CHECK(cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(event)));
+}
+
 static const WginferRuntimeAPI RUNTIME_API = {
     &getDeviceCount,
     &setDevice,
@@ -153,6 +157,7 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &queryEvent,
     &streamWaitEvent,
     &destroyEvent,
+    &synchronizeEvent,
 };
 
 } // namespace runtime_api

@@ -99,6 +99,7 @@ def test_event_orders_buffer_reuse(device_name: str = "cpu"):
         event = api.record_event()
         assert event.query()
         event.wait()
+        event.synchronize()
         return
 
     with torch.cuda.device(0):
@@ -141,7 +142,9 @@ def test_event_orders_buffer_reuse(device_name: str = "cpu"):
                 for dst, src in ((first_host, first), (second_host, second)):
                     api.memcpy_async(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyKind.D2H, reuse_stream)
                 copied = api.record_event(reuse_stream)
-                api.stream_synchronize(reuse_stream)
+                with torch.cuda.device(caller_device):
+                    copied.synchronize()
+                    assert torch.cuda.current_device() == caller_device
                 assert copied.query()
                 torch.testing.assert_close(first_host, original, rtol=0, atol=0)
                 torch.testing.assert_close(second_host, replacement, rtol=0, atol=0)

@@ -71,6 +71,7 @@ static const WginferRuntimeAPI NOOP_RUNTIME_API = {
     [](wginferEvent_t) -> bool { EXCEPTION_UNSUPPORTED_DEVICE; },
     [](wginferStream_t, wginferEvent_t) { EXCEPTION_UNSUPPORTED_DEVICE; },
     [](wginferEvent_t) { EXCEPTION_UNSUPPORTED_DEVICE; },
+    [](wginferEvent_t) { EXCEPTION_UNSUPPORTED_DEVICE; },
 };
 
 const WginferRuntimeAPI *getUnsupportedRuntimeAPI() {

@@ -139,6 +139,10 @@ void destroyEvent(wginferEvent_t event) {
     mcEventDestroy(reinterpret_cast<mcEvent_t>(event));
 }
 
+void synchronizeEvent(wginferEvent_t event) {
+    checkStatus(mcEventSynchronize(reinterpret_cast<mcEvent_t>(event)), "mcEventSynchronize");
+}
+
 static const WginferRuntimeAPI RUNTIME_API = {
     &getDeviceCount,
     &setDevice,
@@ -158,6 +162,7 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &queryEvent,
     &streamWaitEvent,
     &destroyEvent,
+    &synchronizeEvent,
 };
 
 } // namespace runtime_api

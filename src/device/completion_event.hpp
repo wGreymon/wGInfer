@@ -13,6 +13,8 @@ public:
     CompletionEvent &operator=(const CompletionEvent &) = delete;
 
     bool query() const;
+    // Block the host until the recorded work completes.
+    void synchronize() const;
     // Reuse the native event on its device. Previously enqueued waits keep
     // their original snapshot. The owner must serialize new records and waits.
     void record(wginferStream_t stream);

@@ -73,6 +73,7 @@ static const WginferRuntimeAPI RUNTIME_API = {
     [](wginferEvent_t) { return true; },
     [](wginferStream_t, wginferEvent_t) {},
     [](wginferEvent_t) {},
+    [](wginferEvent_t) {},
 };
 
 } // namespace runtime_api

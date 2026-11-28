@@ -27,6 +27,11 @@ bool CompletionEvent::query() const {
     return _api->query_event(_event);
 }
 
+void CompletionEvent::synchronize() const {
+    ScopedDevice scope(_api, _device_id);
+    _api->synchronize_event(_event);
+}
+
 void CompletionEvent::record(wginferStream_t stream) {
     ScopedDevice scope(_api, _device_id);
     _api->record_event(_event, stream);
