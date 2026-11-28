@@ -30,6 +30,10 @@ void PyRuntimeAPI::stream_synchronize(std::uintptr_t stream) const {
     api_->stream_synchronize(reinterpret_cast<wginferStream_t>(stream));
 }
 
+std::unique_ptr<device::CompletionEvent> PyRuntimeAPI::record_event(std::uintptr_t stream) const {
+    return std::make_unique<device::CompletionEvent>(api_, reinterpret_cast<wginferStream_t>(stream));
+}
+
 std::uintptr_t PyRuntimeAPI::malloc_device(size_t size) const {
     return reinterpret_cast<std::uintptr_t>(api_->malloc_device(size));
 }

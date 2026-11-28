@@ -66,7 +66,14 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &freeHost,
     &memcpySync,
     &memcpyAsync,
-    []() { return 0; }};
+    []() { return 0; },
+    // CPU submission completes inline, so a recorded event is always ready.
+    []() -> wginferEvent_t { return nullptr; },
+    [](wginferEvent_t, wginferStream_t) {},
+    [](wginferEvent_t) { return true; },
+    [](wginferStream_t, wginferEvent_t) {},
+    [](wginferEvent_t) {},
+};
 
 } // namespace runtime_api
 

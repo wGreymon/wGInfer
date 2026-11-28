@@ -64,11 +64,14 @@ void destroyStream(wginferStream_t stream) {
     }
 }
 
-void streamSynchronize(wginferStream_t stream) {
-    const auto status = mcStreamSynchronize(reinterpret_cast<mcStream_t>(stream));
+static void checkStatus(mcError_t status, const char *operation) {
     if (status != mcSuccess) {
-        throw std::runtime_error("mcStreamSynchronize failed with error " + std::to_string(status));
+        throw std::runtime_error(std::string(operation) + " failed with error " + std::to_string(status));
     }
+}
+
+void streamSynchronize(wginferStream_t stream) {
+    checkStatus(mcStreamSynchronize(reinterpret_cast<mcStream_t>(stream)), "mcStreamSynchronize");
 }
 
 void *mallocDevice(size_t size) {
@@ -101,6 +104,41 @@ void memcpyAsync(void *dst, const void *src, size_t size, wginferMemcpyKind_t ki
     mcMemcpyAsync(dst, src, size, toMcMemcpyKind(kind), s);
 }
 
+wginferEvent_t createEvent() {
+    mcEvent_t event;
+    checkStatus(mcEventCreateWithFlags(&event, mcEventDisableTiming), "mcEventCreateWithFlags");
+    return reinterpret_cast<wginferEvent_t>(event);
+}
+
+void recordEvent(wginferEvent_t event, wginferStream_t stream) {
+    const auto native_event = reinterpret_cast<mcEvent_t>(event);
+    const auto native_stream = reinterpret_cast<mcStream_t>(stream);
+    checkStatus(mcEventRecord(native_event, native_stream), "mcEventRecord");
+}
+
+bool queryEvent(wginferEvent_t event) {
+    const auto status = mcEventQuery(reinterpret_cast<mcEvent_t>(event));
+    if (status == mcErrorNotReady) {
+        // Keep a normal pending query out of subsequent kernel launch checks.
+        if (mcPeekAtLastError() == mcErrorNotReady) {
+            (void)mcGetLastError();
+        }
+        return false;
+    }
+    checkStatus(status, "mcEventQuery");
+    return true;
+}
+
+void streamWaitEvent(wginferStream_t stream, wginferEvent_t event) {
+    const auto native_stream = reinterpret_cast<mcStream_t>(stream);
+    const auto native_event = reinterpret_cast<mcEvent_t>(event);
+    checkStatus(mcStreamWaitEvent(native_stream, native_event, 0), "mcStreamWaitEvent");
+}
+
+void destroyEvent(wginferEvent_t event) {
+    mcEventDestroy(reinterpret_cast<mcEvent_t>(event));
+}
+
 static const WginferRuntimeAPI RUNTIME_API = {
     &getDeviceCount,
     &setDevice,
@@ -115,6 +153,11 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &memcpySync,
     &memcpyAsync,
     &getDevice,
+    &createEvent,
+    &recordEvent,
+    &queryEvent,
+    &streamWaitEvent,
+    &destroyEvent,
 };
 
 } // namespace runtime_api

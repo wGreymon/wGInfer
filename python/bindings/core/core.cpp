@@ -43,6 +43,12 @@ void bind_enums(py::module_ &m) {
 }
 
 void bind_runtime(py::module_ &m) {
+    py::class_<device::CompletionEvent>(m, "CompletionEvent")
+        .def("query", &device::CompletionEvent::query, "Check whether the recorded work has completed.")
+        .def("wait", [](const device::CompletionEvent &event, std::uintptr_t stream) {
+            event.wait(reinterpret_cast<wginferStream_t>(stream));
+        }, py::arg("stream") = 0, "Enqueue a wait on a stream of the recording device.");
+
     py::class_<PyRuntimeAPI>(m, "RuntimeAPI")
         .def(py::init<wginferDeviceType_t>(), py::arg("device_type"))
         .def("get_device_count", &PyRuntimeAPI::get_device_count)
@@ -51,6 +57,8 @@ void bind_runtime(py::module_ &m) {
         .def("create_stream", &PyRuntimeAPI::create_stream)
         .def("destroy_stream", &PyRuntimeAPI::destroy_stream, py::arg("stream"))
         .def("stream_synchronize", &PyRuntimeAPI::stream_synchronize, py::arg("stream"))
+        .def("record_event", &PyRuntimeAPI::record_event, py::arg("stream") = 0,
+             "Record completion of prior work on the current device's stream.")
         .def("malloc_device", &PyRuntimeAPI::malloc_device, py::arg("size"))
         .def("free_device", &PyRuntimeAPI::free_device, py::arg("ptr"))
         .def("malloc_host", &PyRuntimeAPI::malloc_host, py::arg("size"))

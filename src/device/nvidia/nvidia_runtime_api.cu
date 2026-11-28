@@ -99,6 +99,41 @@ void memcpyAsync(void *dst, const void *src, size_t size, wginferMemcpyKind_t ki
     cudaMemcpyAsync(dst, src, size, toCudaMemcpyKind(kind), s);
 }
 
+wginferEvent_t createEvent() {
+    cudaEvent_t event;
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    return reinterpret_cast<wginferEvent_t>(event);
+}
+
+void recordEvent(wginferEvent_t event, wginferStream_t stream) {
+    const auto native_event = reinterpret_cast<cudaEvent_t>(event);
+    const auto native_stream = reinterpret_cast<cudaStream_t>(stream);
+    CUDA_CHECK(cudaEventRecord(native_event, native_stream));
+}
+
+bool queryEvent(wginferEvent_t event) {
+    const auto status = cudaEventQuery(reinterpret_cast<cudaEvent_t>(event));
+    if (status == cudaErrorNotReady) {
+        // Keep a normal pending query out of subsequent kernel launch checks.
+        if (cudaPeekAtLastError() == cudaErrorNotReady) {
+            (void)cudaGetLastError();
+        }
+        return false;
+    }
+    CUDA_CHECK(status);
+    return true;
+}
+
+void streamWaitEvent(wginferStream_t stream, wginferEvent_t event) {
+    const auto native_stream = reinterpret_cast<cudaStream_t>(stream);
+    const auto native_event = reinterpret_cast<cudaEvent_t>(event);
+    CUDA_CHECK(cudaStreamWaitEvent(native_stream, native_event, 0));
+}
+
+void destroyEvent(wginferEvent_t event) {
+    cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event));
+}
+
 static const WginferRuntimeAPI RUNTIME_API = {
     &getDeviceCount,
     &setDevice,
@@ -113,6 +148,11 @@ static const WginferRuntimeAPI RUNTIME_API = {
     &memcpySync,
     &memcpyAsync,
     &getDevice,
+    &createEvent,
+    &recordEvent,
+    &queryEvent,
+    &streamWaitEvent,
+    &destroyEvent,
 };
 
 } // namespace runtime_api

@@ -49,6 +49,7 @@ typedef enum {
 // Runtime Types
 // Stream
 typedef void *wginferStream_t;
+typedef struct WginferEvent *wginferEvent_t;
 
 // Memory Copy Directions
 typedef enum {

@@ -65,7 +65,12 @@ static const WginferRuntimeAPI NOOP_RUNTIME_API = {
     &freeHost,
     &memcpySync,
     &memcpyAsync,
-    []() -> int { EXCEPTION_UNSUPPORTED_DEVICE; }
+    []() -> int { EXCEPTION_UNSUPPORTED_DEVICE; },
+    []() -> wginferEvent_t { EXCEPTION_UNSUPPORTED_DEVICE; },
+    [](wginferEvent_t, wginferStream_t) { EXCEPTION_UNSUPPORTED_DEVICE; },
+    [](wginferEvent_t) -> bool { EXCEPTION_UNSUPPORTED_DEVICE; },
+    [](wginferStream_t, wginferEvent_t) { EXCEPTION_UNSUPPORTED_DEVICE; },
+    [](wginferEvent_t) { EXCEPTION_UNSUPPORTED_DEVICE; },
 };
 
 const WginferRuntimeAPI *getUnsupportedRuntimeAPI() {

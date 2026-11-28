@@ -33,6 +33,11 @@ struct WginferRuntimeAPI {
     memcpy_sync_api memcpy_sync;
     memcpy_async_api memcpy_async;
     int (*get_device)();
+    wginferEvent_t (*create_event)();
+    void (*record_event)(wginferEvent_t, wginferStream_t);
+    bool (*query_event)(wginferEvent_t);
+    void (*stream_wait_event)(wginferStream_t, wginferEvent_t);
+    void (*destroy_event)(wginferEvent_t);
 };
 
 namespace wginfer::device {

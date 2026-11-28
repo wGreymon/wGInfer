@@ -2,7 +2,7 @@
 
 #include <pybind11/pybind11.h>
 
-#include "device/runtime_api.hpp"
+#include "device/completion_event.hpp"
 #include "tensor/tensor.hpp"
 #include "wginfer.h"
 
@@ -57,6 +57,7 @@ public:
     std::uintptr_t create_stream() const;
     void destroy_stream(std::uintptr_t stream) const;
     void stream_synchronize(std::uintptr_t stream) const;
+    std::unique_ptr<device::CompletionEvent> record_event(std::uintptr_t stream) const;
     std::uintptr_t malloc_device(size_t size) const;
     void free_device(std::uintptr_t ptr) const;
     std::uintptr_t malloc_host(size_t size) const;

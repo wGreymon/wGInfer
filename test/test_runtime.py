@@ -1,6 +1,7 @@
 import torch
 from test_utils import *
 from wginfer.core import MemcpyKind
+from wginfer.core import Ops
 from wginfer.core import RuntimeAPI
 import argparse
 
@@ -89,11 +90,72 @@ def test_stream_synchronize(device_name: str = "cpu"):
                 stream.synchronize()
 
 
+def test_event_orders_buffer_reuse(device_name: str = "cpu"):
+    device = wginfer_device(device_name)
+    api = RuntimeAPI(device)
+    if api.get_device_count() == 0:
+        return
+    if device_name == "cpu":
+        event = api.record_event()
+        assert event.query()
+        event.wait()
+        return
+
+    with torch.cuda.device(0):
+        original = torch.arange(16, dtype=torch.float32, pin_memory=True).reshape(2, 8)
+        replacement = torch.full_like(original, -3, pin_memory=True)
+        weight = Tensor((8, 8), device=device)
+        identity = torch.eye(8, dtype=original.dtype)
+        weight.load(identity.data_ptr())
+        scratch, first, second = [Tensor(original.shape, device=device) for _ in range(3)]
+        first_host, second_host = [torch.empty_like(original, pin_memory=True) for _ in range(2)]
+        nbytes = original.numel() * original.element_size()
+
+        scratch.load(original.data_ptr())
+        Ops.linear(first, scratch, weight)
+        api.stream_synchronize(0)
+        a, b, default = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.default_stream()
+        caller_device = 1 if api.get_device_count() > 1 else 0
+        for producer, consumer in ((a, b), (default, b), (a, default)):
+            read_stream, reuse_stream = producer.cuda_stream, consumer.cuda_stream
+            first.load(replacement.data_ptr())
+            api.stream_synchronize(0)
+            try:
+                api.memcpy_async(scratch.data_ptr(), original.data_ptr(), nbytes, MemcpyKind.H2D, read_stream)
+                if device_name == "nvidia":
+                    with torch.cuda.stream(producer):
+                        torch.cuda._sleep(50_000_000)
+                Ops.linear(first, scratch, weight, stream=read_stream)
+                # If this earlier marker is pending, the later event must also be pending.
+                earlier = torch.cuda.Event()
+                earlier.record(producer)
+                last_read = api.record_event(read_stream)
+                with torch.cuda.device(caller_device):
+                    assert not last_read.query() or earlier.query()
+                    last_read.wait(reuse_stream)
+                    del last_read  # A queued wait survives destruction of its event.
+                    assert torch.cuda.current_device() == caller_device
+
+                api.memcpy_async(scratch.data_ptr(), replacement.data_ptr(), nbytes, MemcpyKind.H2D, reuse_stream)
+                Ops.linear(second, scratch, weight, stream=reuse_stream)
+                for dst, src in ((first_host, first), (second_host, second)):
+                    api.memcpy_async(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyKind.D2H, reuse_stream)
+                copied = api.record_event(reuse_stream)
+                api.stream_synchronize(reuse_stream)
+                assert copied.query()
+                torch.testing.assert_close(first_host, original, rtol=0, atol=0)
+                torch.testing.assert_close(second_host, replacement, rtol=0, atol=0)
+            finally:
+                producer.synchronize()
+                consumer.synchronize()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia", "metax"], type=str)
     args = parser.parse_args()
     test_basic_runtime_api(args.device)
     test_stream_synchronize(args.device)
+    test_event_orders_buffer_reuse(args.device)
     
     print("\033[92mTest passed!\033[0m\n")
