@@ -10,11 +10,9 @@
 #endif
 
 #ifdef __cplusplus
-#define __C extern "C"
 #include <cstddef>
 #include <cstdint>
 #else
-#define __C
 #include <stddef.h>
 #include <stdint.h>
 #endif

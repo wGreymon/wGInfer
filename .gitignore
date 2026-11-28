@@ -1,8 +1,11 @@
 # 文档
 docs/
+interview/
 # 模型权重
 model.safetensors
 *.safetensors
+qwen2_5
+qwen3_5
 
 # 辅助脚本与 IDE/构建生成
 .clangd
