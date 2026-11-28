@@ -1,0 +1,121 @@
+"""Offline Qwen2 cache regression and optional single-request timing."""
+
+import argparse
+import statistics
+import tempfile
+import time
+
+import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
+from wginfer.core import DeviceType, RuntimeAPI
+from wginfer.models import create_model
+
+
+def build_models(directory, device):
+    config = Qwen2Config(
+        vocab_size=97,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        tie_word_embeddings=False,
+        eos_token_id=96,
+        attn_implementation="eager",
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(7)
+        reference = Qwen2ForCausalLM(config).to(torch.bfloat16).eval()
+    reference.save_pretrained(directory)
+    engine = create_model("qwen2", directory, device)
+    return reference, engine
+
+
+def prompt_tokens(length):
+    return [(7 * i + 3) % 96 for i in range(length)]
+
+
+@torch.inference_mode()
+def check_cache_and_generation(reference, engine):
+    prompt = prompt_tokens(65)
+    expected_ids = reference(torch.tensor([prompt]), use_cache=False).logits[0].argmax(-1).tolist()
+    meta = engine.meta
+    bytes_per_token = 2 * meta.nlayer * meta.nkvh * meta.dh * reference.dtype.itemsize
+    dense_capacity = meta.maxseq * bytes_per_token
+
+    # Chunk endpoints exercise prefill, prefill with history, and one-token decode.
+    for endpoints in ((65,), (8, 63, 64, 65), (1, 2, 3, 65)):
+        engine.model.reset_cache()
+        assert engine.model.kv_cache_stats() == {"cached_tokens": 0, "reserved_bytes": dense_capacity}
+        start = 0
+        for end in endpoints:
+            actual = engine.model.infer(prompt[start:end])
+            assert actual == expected_ids[end - 1], (start, end, actual, expected_ids[end - 1])
+            assert engine.model.kv_cache_stats() == {"cached_tokens": end, "reserved_bytes": dense_capacity}
+            start = end
+
+    # Both public generation paths must start a fresh request on the same instance.
+    prompt = [9, 4, 6, 12]
+    expected = []
+    for _ in range(8):
+        logits = reference(torch.tensor([prompt + expected]), use_cache=False).logits
+        expected.append(int(logits[0, -1].argmax()))
+        if expected[-1] == meta.end_token:
+            break
+    options = dict(max_new_tokens=8, top_k=1, top_p=1.0, temperature=1.0)
+    assert engine.generate(prompt, **options) == prompt + expected
+    assert list(engine.generate_stream(prompt, **options)) == expected
+    return expected
+
+
+def benchmark_generation(engine, device):
+    api = RuntimeAPI(device)
+    warmup, repeats, decode_steps = 2, 10, 8
+    print(f"warmup={warmup} repeats={repeats} decode_steps={decode_steps}")
+    for prompt_length in (8, 64, 120):
+        prompt = prompt_tokens(prompt_length)
+        prefill_ms, decode_ms = [], []
+        for trial in range(warmup + repeats):
+            engine.model.reset_cache()
+            api.device_synchronize()
+            start = time.perf_counter()
+            token = engine.model.infer(prompt)
+            api.device_synchronize()
+            first_token = time.perf_counter()
+            for _ in range(decode_steps):
+                token = engine.model.infer([token])
+            api.device_synchronize()
+            end = time.perf_counter()
+            if trial >= warmup:
+                prefill_ms.append(1000 * (first_token - start))
+                decode_ms.append(1000 * (end - first_token) / decode_steps)
+
+        stats = engine.model.kv_cache_stats()
+        assert stats["cached_tokens"] == prompt_length + decode_steps
+        print(f"prompt={prompt_length} cached_tokens={stats['cached_tokens']} "
+              f"kv_reserved_bytes={stats['reserved_bytes']}")
+        for name, samples in (("prefill ms", prefill_ms), ("decode ms/token", decode_ms)):
+            print(f"  {name}: median={statistics.median(samples):.3f} "
+                  f"range=[{min(samples):.3f}, {max(samples):.3f}]")
+
+
+def test_qwen2_cache():
+    with tempfile.TemporaryDirectory() as directory:
+        reference, engine = build_models(directory, DeviceType.CPU)
+        check_cache_and_generation(reference, engine)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cpu", "nvidia"), default="cpu")
+    parser.add_argument("--benchmark", action="store_true")
+    args = parser.parse_args()
+    device = DeviceType.CPU if args.device == "cpu" else DeviceType.NVIDIA
+    with tempfile.TemporaryDirectory() as directory:
+        reference, engine = build_models(directory, device)
+        output = check_cache_and_generation(reference, engine)
+        print(f"Qwen2 cache and greedy generation passed on {args.device}, output={output}")
+        if args.benchmark:
+            benchmark_generation(engine, device)

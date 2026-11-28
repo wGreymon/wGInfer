@@ -192,6 +192,16 @@ void Model::reset_cache() {
     _cache_len = 0;
 }
 
+KVCacheStats Model::kv_cache_stats() const {
+    size_t reserved_bytes = 0;
+    for (size_t layer = 0; layer < _k_cache.size(); ++layer) {
+        const auto &key = _k_cache[layer];
+        const auto &value = _v_cache[layer];
+        reserved_bytes += key->numel() * key->elementSize() + value->numel() * value->elementSize();
+    }
+    return {_cache_len, reserved_bytes};
+}
+
 // 有就复用，没有就创建
 void Model::ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype) {
     const bool need_new = (!tensor)

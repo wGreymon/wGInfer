@@ -59,6 +59,11 @@ struct ModelWeights {
     std::vector<tensor_t> mlp_down_w; // [nlayer] x [hs, di]       down_proj.weight : [1536, 8960]
 };
 
+struct KVCacheStats {
+    size_t cached_tokens;
+    size_t reserved_bytes; // K/V tensor storage across all layers
+};
+
 // 模型类
 class Model {
 private:
@@ -132,6 +137,7 @@ public:
 
     // 重置 KV Cache
     void reset_cache();
+    KVCacheStats kv_cache_stats() const;
 };
 
 } // namespace wginfer::models::qwen2

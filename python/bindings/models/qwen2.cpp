@@ -106,6 +106,14 @@ public:
         model_->reset_cache();
     }
 
+    py::dict kv_cache_stats() const {
+        auto stats = model_->kv_cache_stats();
+        py::dict result;
+        result["cached_tokens"] = stats.cached_tokens;
+        result["reserved_bytes"] = stats.reserved_bytes;
+        return result;
+    }
+
     void set_weight(const std::string &name, const std::shared_ptr<PyTensor> &tensor) {
         assign_global_weight(model_->weights(), name, tensor->tensor());
     }
@@ -161,6 +169,7 @@ void bind_qwen2(py::module_ &m) {
             py::arg("device_id") = 0)
         .def("meta", &PyQwen2Model::meta, py::return_value_policy::reference_internal)
         .def("reset_cache", &PyQwen2Model::reset_cache)
+        .def("kv_cache_stats", &PyQwen2Model::kv_cache_stats)
         .def("set_weight", &PyQwen2Model::set_weight, py::arg("name"), py::arg("tensor"))
         .def("set_layer_weight", &PyQwen2Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor"))
         .def(
