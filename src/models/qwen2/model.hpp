@@ -86,7 +86,7 @@ private:
 
     // 临时张量（避免重复分配）
     tensor_t _x;             // 当前隐藏状态 [seqlen, hs]
-    tensor_t _x_norm;        // 归一化后的隐藏状态
+    std::shared_ptr<core::StorageWorkspace> _norm_workspace;
     tensor_t _q_flat;        // [seqlen, nh * dh]
     tensor_t _k_flat;        // [seqlen, nkvh * dh]
     tensor_t _v_flat;        // [seqlen, nkvh * dh]
@@ -113,7 +113,8 @@ private:
 
     // 前向传播辅助函数
     void ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype);
-    void forward_transformer_block(size_t layer_idx, tensor_t &x, size_t seqlen, size_t total_len, tensor_t pos_ids_q);
+    void forward_transformer_block(size_t layer_idx, tensor_t &x, const tensor_t &x_norm,
+                                   size_t seqlen, size_t total_len, tensor_t pos_ids_q);
     void update_kv_cache(size_t layer_idx, tensor_t k_new, tensor_t v_new, size_t seqlen, size_t old_len);
 
 public:

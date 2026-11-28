@@ -14,6 +14,7 @@ public:
     StorageWorkspace(const StorageWorkspace &) = delete;
     StorageWorkspace &operator=(const StorageWorkspace &) = delete;
 
+    size_t capacity() const; // bytes
     storage_t acquire(wginferStream_t stream = nullptr);
 
 private:

@@ -46,7 +46,8 @@ def check_cache_and_generation(reference, engine):
     dense_capacity = meta.maxseq * bytes_per_token
 
     # Chunk endpoints exercise prefill, prefill with history, and one-token decode.
-    for endpoints in ((65,), (8, 63, 64, 65), (1, 2, 3, 65)):
+    # Start with a short chunk so the same model must also grow its working storage.
+    for endpoints in ((8, 63, 64, 65), (65,), (1, 2, 3, 65)):
         engine.model.reset_cache()
         assert engine.model.kv_cache_stats() == {"cached_tokens": 0, "reserved_bytes": dense_capacity}
         start = 0

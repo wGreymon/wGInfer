@@ -50,6 +50,10 @@ struct StorageWorkspace::Borrow {
 StorageWorkspace::StorageWorkspace(Runtime &runtime, size_t capacity)
     : _state(std::make_shared<State>(runtime, capacity)) {}
 
+size_t StorageWorkspace::capacity() const {
+    return _state->storage->size();
+}
+
 storage_t StorageWorkspace::acquire(wginferStream_t stream) {
     std::lock_guard lock(_state->mutex);
     if (_state->return_error) {

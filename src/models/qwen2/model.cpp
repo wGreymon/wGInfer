@@ -250,13 +250,13 @@ void Model::update_kv_cache(size_t layer_idx, tensor_t k_new, tensor_t v_new, si
 }
 
 // transformer block
-void Model:: forward_transformer_block(size_t layer_idx, tensor_t &x, size_t seqlen, size_t total_len, tensor_t pos_ids_q) {
+void Model::forward_transformer_block(size_t layer_idx, tensor_t &x, const tensor_t &x_norm,
+                                      size_t seqlen, size_t total_len, tensor_t pos_ids_q) {
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
 
     // 1. Pre-attention norm
-    ensure_tensor(_x_norm, {seqlen, _meta.hs}, _meta.dtype);
-    ops::rms_norm(_x_norm, x, _weights.attn_norm_w[layer_idx], _meta.epsilon);
+    ops::rms_norm(x_norm, x, _weights.attn_norm_w[layer_idx], _meta.epsilon);
 
     // 2. Attention
     // 2.1 计算 Q, K, V
@@ -274,9 +274,9 @@ void Model:: forward_transformer_block(size_t layer_idx, tensor_t &x, size_t seq
     tensor_t k_bias = (_weights.attn_k_b[layer_idx] && _weights.attn_k_b[layer_idx]->numel() > 0) ? _weights.attn_k_b[layer_idx] : _dummy_bias_kv;
     tensor_t v_bias = (_weights.attn_v_b[layer_idx] && _weights.attn_v_b[layer_idx]->numel() > 0) ? _weights.attn_v_b[layer_idx] : _dummy_bias_kv;
 
-    ops::linear(_q_flat, _x_norm, _weights.attn_q_w[layer_idx], q_bias);
-    ops::linear(_k_flat, _x_norm, _weights.attn_k_w[layer_idx], k_bias);
-    ops::linear(_v_flat, _x_norm, _weights.attn_v_w[layer_idx], v_bias);
+    ops::linear(_q_flat, x_norm, _weights.attn_q_w[layer_idx], q_bias);
+    ops::linear(_k_flat, x_norm, _weights.attn_k_w[layer_idx], k_bias);
+    ops::linear(_v_flat, x_norm, _weights.attn_v_w[layer_idx], v_bias);
 
     // Reshape: [seqlen, nh * dh] -> [seqlen, nh, dh]
     _q = _q_flat->view({seqlen, _meta.nh, _meta.dh});
@@ -314,16 +314,15 @@ void Model:: forward_transformer_block(size_t layer_idx, tensor_t &x, size_t seq
     x = _x_attn;
 
     // 3. Post-attention norm
-    ensure_tensor(_x_norm, {seqlen, _meta.hs}, _meta.dtype);
-    ops::rms_norm(_x_norm, x, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
+    ops::rms_norm(x_norm, x, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
 
     // 4. MLP
     // x_norm: [seqlen, hs]
     ensure_tensor(_gate, {seqlen, _meta.di}, _meta.dtype);
     ensure_tensor(_up, {seqlen, _meta.di}, _meta.dtype);
 
-    ops::linear(_gate, _x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
-    ops::linear(_up, _x_norm, _weights.mlp_up_w[layer_idx], nullptr);
+    ops::linear(_gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
+    ops::linear(_up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
 
     ensure_tensor(_swiglu_out, {seqlen, _meta.di}, _meta.dtype);
     ops::swiglu(_swiglu_out, _gate, _up);
@@ -360,19 +359,25 @@ tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
         _pos_ids_q->load(pos_ids_q_host.data());
     }
 
+    // RMSNorm and all its consumers use the default stream throughout this forward.
+    const size_t norm_bytes = _x->numel() * _x->elementSize();
+    if (!_norm_workspace || _norm_workspace->capacity() < norm_bytes) {
+        _norm_workspace = std::make_shared<core::StorageWorkspace>(core::context().runtime(), norm_bytes);
+    }
+    const auto x_norm = Tensor::fromStorage(_norm_workspace->acquire(), _x->numel(), _x->dtype())->view(_x->shape());
+
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
-        forward_transformer_block(i, _x, seqlen, total_len, _pos_ids_q);
+        forward_transformer_block(i, _x, x_norm, seqlen, total_len, _pos_ids_q);
     }
 
     // 4. Output norm
-    ensure_tensor(_x_norm, {seqlen, _meta.hs}, _meta.dtype);
-    ops::rms_norm(_x_norm, _x, _weights.out_norm_w, _meta.epsilon);
+    ops::rms_norm(x_norm, _x, _weights.out_norm_w, _meta.epsilon);
 
     // 5. Output projection (logits)，_logits: [seqlen, voc]
     ensure_tensor(_logits, {seqlen, _meta.voc}, _meta.dtype);
     // out_embed 应该是 [voc, hs]，linear 计算 Y = X W^T，所以 Y = [seqlen, voc]
-    ops::linear(_logits, _x_norm, _weights.out_embed, nullptr);
+    ops::linear(_logits, x_norm, _weights.out_embed, nullptr);
 
     return _logits;
 }
