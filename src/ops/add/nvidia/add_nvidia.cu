@@ -1,65 +1,57 @@
 #include "add_nvidia.cuh"
 
 #include "../../../utils.hpp"
-
 #include "../../../utils/gpu_utils.hpp"
 
-__global__ void add_f32_kernel(float *c, const float *a, const float *b, size_t n) {
-    int idx = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
-    if (idx < n) {
-        float4 reg_a = LOAD_FLOAT4(a[idx]);
-        float4 reg_b = LOAD_FLOAT4(b[idx]);
-        float4 reg_c;
-        reg_c.x = reg_a.x + reg_b.x;
-        reg_c.y = reg_a.y + reg_b.y;
-        reg_c.z = reg_a.z + reg_b.z;
-        reg_c.w = reg_a.w + reg_b.w;
-        STORE_FLOAT4(c[idx]) = reg_c;
+#include <cstdint>
+
+namespace {
+
+template <typename T>
+__device__ T add_values(T a, T b) {
+    return a + b;
+}
+
+__device__ float4 add_values(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+template <typename T, typename Pack>
+__global__ void add_kernel(T *out, const T *a, const T *b, size_t numel) {
+    constexpr size_t width = sizeof(Pack) / sizeof(T);
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t packs = numel / width;
+    if (index < packs) {
+        const Pack lhs = reinterpret_cast<const Pack *>(a)[index];
+        const Pack rhs = reinterpret_cast<const Pack *>(b)[index];
+        reinterpret_cast<Pack *>(out)[index] = add_values(lhs, rhs);
+    } else if (index == packs) {
+        for (size_t lane = 0; lane < numel % width; ++lane) {
+            const size_t i = packs * width + lane;
+            out[i] = a[i] + b[i];
+        }
     }
 }
 
-__global__ void add_f16_kernel(half *c, const half *a, const half *b, size_t n) {
-    int idx = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
-    if (idx < n) {
-        half2 reg_a = LOAD_HALF2(a[idx]);
-        half2 reg_b = LOAD_HALF2(b[idx]);
-        half2 reg_c;
-        reg_c.x = __hadd(reg_a.x, reg_b.x);
-        reg_c.y = __hadd(reg_a.y, reg_b.y);
-        STORE_HALF2(c[idx]) = reg_c;
+template <typename T, typename Pack>
+void launch_add(std::byte *out, const std::byte *a, const std::byte *b, size_t numel, cudaStream_t stream) {
+    constexpr unsigned int threads = 256;
+    constexpr size_t width = sizeof(Pack) / sizeof(T);
+    const auto addresses = reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(a)
+                           | reinterpret_cast<std::uintptr_t>(b);
+    auto *dst = reinterpret_cast<T *>(out);
+    const auto *lhs = reinterpret_cast<const T *>(a);
+    const auto *rhs = reinterpret_cast<const T *>(b);
+    if (addresses % alignof(Pack) == 0) {
+        const dim3 grid(1 + (numel - 1) / (threads * width));
+        add_kernel<T, Pack><<<grid, threads, 0, stream>>>(dst, lhs, rhs, numel);
+    } else {
+        const dim3 grid(1 + (numel - 1) / threads);
+        add_kernel<T, T><<<grid, threads, 0, stream>>>(dst, lhs, rhs, numel);
     }
 }
 
-__global__ void add_bf16_kernel(__nv_bfloat16 *c, const __nv_bfloat16 *a, const __nv_bfloat16 *b, size_t n) {
-    int idx = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
-    if (idx < n) {
-        __nv_bfloat162 reg_a = LOAD_BFLOAT2(a[idx]);
-        __nv_bfloat162 reg_b = LOAD_BFLOAT2(b[idx]);
-        __nv_bfloat162 reg_c;
-        reg_c.x = __hadd(reg_a.x, reg_b.x);
-        reg_c.y = __hadd(reg_a.y, reg_b.y);
-        STORE_BFLOAT2(c[idx]) = reg_c;
-    }
-}
-
-void config_launch(dim3 &block, dim3 &grid, wginferDataType_t type, size_t numel) {
-    switch (type) {
-    case WGINFER_DTYPE_F32:
-        block = dim3(256);
-        grid = dim3(CEIL(CEIL(numel,4), 256));
-        break;
-    case WGINFER_DTYPE_F16:
-        block = dim3(256);
-        grid = dim3(CEIL(CEIL(numel,2), 256));
-        break;
-    case WGINFER_DTYPE_BF16:
-        block = dim3(256);
-        grid = dim3(CEIL(CEIL(numel,2), 256));
-        break;
-    default:
-        EXCEPTION_UNSUPPORTED_DATATYPE(type);
-    }
-}
+} // namespace
 
 namespace wginfer::ops::nvidia {
 void add(std::byte *c, const std::byte *a, const std::byte *b, wginferDataType_t type,
@@ -67,30 +59,20 @@ void add(std::byte *c, const std::byte *a, const std::byte *b, wginferDataType_t
     if (numel == 0) {
         return;
     }
-
-    dim3 block{0};
-    dim3 grid{0};
-    config_launch(block, grid, type, numel);
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-
     switch (type) {
     case WGINFER_DTYPE_F32:
-        add_f32_kernel<<<grid, block, 0, cuda_stream>>>(
-            reinterpret_cast<float *>(c), reinterpret_cast<const float *>(a), reinterpret_cast<const float *>(b), numel);
+        launch_add<float, float4>(c, a, b, numel, cuda_stream);
         break;
     case WGINFER_DTYPE_F16:
-        add_f16_kernel<<<grid, block, 0, cuda_stream>>>(
-            reinterpret_cast<half *>(c), reinterpret_cast<const half *>(a), reinterpret_cast<const half *>(b), numel);
+        launch_add<half, half2>(c, a, b, numel, cuda_stream);
         break;
     case WGINFER_DTYPE_BF16:
-        add_bf16_kernel<<<grid, block, 0, cuda_stream>>>(
-            reinterpret_cast<__nv_bfloat16 *>(c), reinterpret_cast<const __nv_bfloat16 *>(a),
-            reinterpret_cast<const __nv_bfloat16 *>(b), numel);
+        launch_add<__nv_bfloat16, __nv_bfloat162>(c, a, b, numel, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(type);
     }
-
     CUDA_CHECK(cudaGetLastError());
 }
 

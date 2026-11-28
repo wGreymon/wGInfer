@@ -4,7 +4,10 @@ import os
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 import torch
-from test_utils import random_tensor, check_equal, benchmark, torch_dtype, wginfer_device, wginfer_dtype
+from test_utils import (
+    benchmark, check_equal, random_tensor, torch_baseline_device,
+    torch_dtype, wginfer_device, wginfer_dtype,
+)
 from wginfer.core import MemcpyKind, Ops, RuntimeAPI, Tensor
 
 
@@ -38,12 +41,55 @@ def test_op_add(
         )
 
 
+def test_add_slices(device_name, dtype_name):
+    device = wginfer_device(device_name)
+    dtype = wginfer_dtype(dtype_name)
+    empty = Tensor((0,), dtype=dtype, device=device)
+    Ops.add(empty, empty, empty)
+
+    width = 4 if dtype_name == "f32" else 2
+
+    def check_slice(length, a_start=4, b_start=4, out_start=4, inplace=False):
+        size = length + 12
+        a = (torch.arange(size) % 17).to(torch_dtype(dtype_name))
+        b = (torch.arange(size) % 13 + 1).to(a.dtype)
+        x, y = [Tensor((size,), dtype=dtype, device=device) for _ in range(2)]
+        x.load(a.data_ptr())
+        y.load(b.data_ptr())
+        if inplace:
+            out, expected, out_start = x, a.clone(), a_start
+        else:
+            out = Tensor((size,), dtype=dtype, device=device)
+            expected = torch.full_like(a, -64)
+            out.load(expected.data_ptr())
+
+        Ops.add(
+            out.slice(0, out_start, out_start + length),
+            x.slice(0, a_start, a_start + length),
+            y.slice(0, b_start, b_start + length),
+        )
+        expected[out_start:out_start + length] = a[a_start:a_start + length] + b[b_start:b_start + length]
+        # Compare the whole parent so writes past either end of the slice are visible.
+        assert check_equal(out, expected.to(torch_baseline_device(device_name)), strict=True), (
+            dtype_name, length, a_start, b_start, out_start, inplace
+        )
+
+    block_elements = 256 * width
+    for length in (1, 2, 3, 4, 5, block_elements - 1, block_elements, block_elements + 1):
+        check_slice(length)
+    check_slice(5, a_start=5)
+    check_slice(5, b_start=5)
+    check_slice(5, out_start=5)
+    check_slice(5, inplace=True)
+    check_slice(5, a_start=5, inplace=True)
+
+
 def test_add_on_stream(device_name, dtype_name):
     device = wginfer_device(device_name)
     api = RuntimeAPI(device)
     with torch.cuda.device(0):
         stream = torch.cuda.Stream()
-        a = torch.arange(32, dtype=torch_dtype(dtype_name), pin_memory=True)
+        a = torch.arange(33, dtype=torch_dtype(dtype_name), pin_memory=True)
         b = torch.full_like(a, 3, pin_memory=True)
         result = torch.zeros_like(a, pin_memory=True)
         size = a.numel() * a.element_size()
@@ -97,8 +143,9 @@ if __name__ == "__main__":
     for shape in testShapes:
         for dtype_name, atol, rtol in testDtypePrec:
             test_op_add(shape, dtype_name, atol, rtol, args.device, args.profile)
-    if args.device != "cpu":
-        for dtype_name, _, _ in testDtypePrec:
+    for dtype_name, _, _ in testDtypePrec:
+        test_add_slices(args.device, dtype_name)
+        if args.device != "cpu":
             test_add_on_stream(args.device, dtype_name)
 
     print("\033[92mTest passed!\033[0m\n")
