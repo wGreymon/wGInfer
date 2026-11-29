@@ -107,6 +107,8 @@ if __name__ == "__main__":
         # Value columns span multiple passes through a block, with a partial query tile.
         testShapes.extend([(1, 19, 4, 2, 32, 131), (7, 19, 4, 2, 32, 131)])
         testShapes.append((11, 3, 4, 1, 7, 9))  # Includes fully masked query rows.
+        # Exercise the last head feature with partial query and KV tiles.
+        testShapes.append((9, 19, 4, 2, 129, 11))
     allDtypePrec = [
         # type, atol, rtol
         ("f32", 1e-5, 1e-5),

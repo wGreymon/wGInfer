@@ -39,6 +39,7 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     extern __shared__ float smem[];
     size_t offset = 0;
 
+    // Store Q and K by feature so neighboring scores read neighboring rows at each depth.
     float *q_shared = smem + offset;
     offset += BLOCK_Q * d;
 
@@ -77,7 +78,7 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         const size_t q_idx = idx / d;
         const size_t d_idx = idx % d;
         const T *q_row = q + ((q_start + q_idx) * nhead + qh) * d;
-        q_shared[q_idx * d + d_idx] = to_float(q_row[d_idx]);
+        q_shared[d_idx * BLOCK_Q + q_idx] = to_float(q_row[d_idx]);
     }
     __syncthreads();
 
@@ -92,7 +93,7 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
             const size_t kv_idx = idx / d;
             const size_t d_idx = idx % d;
             const T *k_row = k + ((kv_start + kv_idx) * nkvhead + kv_head) * d;
-            k_shared[kv_idx * d + d_idx] = to_float(k_row[d_idx]);
+            k_shared[d_idx * BLOCK_KV + kv_idx] = to_float(k_row[d_idx]);
         }
         for (size_t idx = static_cast<size_t>(tid); idx < kv_block_len * dv; idx += static_cast<size_t>(num_threads)) {
             const size_t kv_idx = idx / dv;
@@ -102,22 +103,21 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         }
         __syncthreads();
 
-        for (size_t idx = static_cast<size_t>(tid); idx < q_block_len * kv_block_len; idx += static_cast<size_t>(num_threads)) {
-            const size_t q_idx = idx / kv_block_len;
-            const size_t kv_idx = idx % kv_block_len;
-            const size_t score_offset = q_idx * BLOCK_KV + kv_idx;
+        for (size_t score_idx = static_cast<size_t>(tid); score_idx < q_block_len * BLOCK_KV; score_idx += num_threads) {
+            const size_t q_idx = score_idx / BLOCK_KV;
+            const size_t kv_idx = score_idx % BLOCK_KV;
+            // The right-aligned mask also excludes unused columns in a partial KV tile.
             if (static_cast<ptrdiff_t>(kv_idx) >= first_row_keys + static_cast<ptrdiff_t>(q_idx)) {
-                s_shared[score_offset] = -INFINITY;
+                s_shared[score_idx] = -INFINITY;
                 continue;
             }
 
             float dot = 0.0f;
-            const size_t q_base = q_idx * d;
-            const size_t k_base = kv_idx * d;
+#pragma unroll 8
             for (size_t kd = 0; kd < d; ++kd) {
-                dot += q_shared[q_base + kd] * k_shared[k_base + kd];
+                dot += q_shared[kd * BLOCK_Q + q_idx] * k_shared[kd * BLOCK_KV + kv_idx];
             }
-            s_shared[score_offset] = dot * scale;
+            s_shared[score_idx] = dot * scale;
         }
         __syncthreads();
 
