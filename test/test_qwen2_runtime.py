@@ -9,7 +9,7 @@ from unittest import TestCase
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from wginfer.core import DeviceType, RuntimeAPI
+from wginfer.core import DataType, DeviceType, RuntimeAPI, Tensor
 from wginfer.models import create_model
 
 
@@ -82,6 +82,24 @@ def check_cache_and_generation(reference, engine):
     return expected
 
 
+@torch.inference_mode()
+def check_optional_qkv_biases(reference, device):
+    first, second = reference.model.layers
+    for name in ("q_proj", "k_proj", "v_proj"):
+        getattr(first.self_attn, name).bias = None
+        bias = getattr(second.self_attn, name).bias
+        bias.copy_(torch.linspace(-1, 1, bias.numel()))
+    with tempfile.TemporaryDirectory() as directory:
+        reference.save_pretrained(directory)
+        model = create_model("qwen2", directory, device).model
+    # C++ callers can also represent an absent projection bias with an empty tensor.
+    model.set_layer_weight("attn_k_b", 0, Tensor((0,), dtype=DataType.BF16, device=device))
+    tokens = prompt_tokens(9)
+    expected = reference(torch.tensor([tokens]), use_cache=False).logits[0].argmax(-1)
+    assert model.infer(tokens[:-1]) == expected[-2].item()
+    assert model.infer(tokens[-1:]) == expected[-1].item()
+
+
 def benchmark_generation(engine, device):
     api = RuntimeAPI(device)
     warmup, repeats, decode_steps = 2, 10, 8
@@ -117,6 +135,7 @@ def test_qwen2_cache():
     with tempfile.TemporaryDirectory() as directory:
         reference, engine = build_models(directory, DeviceType.CPU)
         check_cache_and_generation(reference, engine)
+        check_optional_qkv_biases(reference, DeviceType.CPU)
 
 
 if __name__ == "__main__":
@@ -128,6 +147,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         reference, engine = build_models(directory, device)
         output = check_cache_and_generation(reference, engine)
+        check_optional_qkv_biases(reference, device)
         print(f"Qwen2 cache and greedy generation passed on {args.device}, output={output}")
         if args.benchmark:
             benchmark_generation(engine, device)

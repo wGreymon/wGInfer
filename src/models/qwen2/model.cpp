@@ -16,6 +16,11 @@ namespace wginfer::models::qwen2 {
 
 namespace {
 
+tensor_t optional_bias(const tensor_t &bias) {
+    // Qwen2 accepts both a missing weight and a zero-element tensor for an omitted bias.
+    return bias && bias->numel() == 0 ? nullptr : bias;
+}
+
 int64_t argmax_host(const std::vector<float> &vals) {
     ASSERT(!vals.empty(), "argmax_host: input must not be empty");
     size_t best = 0;
@@ -164,24 +169,6 @@ Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_
     _weights.mlp_gate_w.resize(_meta.nlayer);
     _weights.mlp_up_w.resize(_meta.nlayer);
     _weights.mlp_down_w.resize(_meta.nlayer);
-
-    // 创建 dummy bias tensors（全零，用于没有 bias 的层）
-    _dummy_bias_hs = Tensor::create({_meta.hs}, _meta.dtype, _device_type, _device_id);
-    _dummy_bias_di = Tensor::create({_meta.di}, _meta.dtype, _device_type, _device_id);
-    _dummy_bias_q = Tensor::create({_meta.nh * _meta.dh}, _meta.dtype, _device_type, _device_id);
-    _dummy_bias_kv = Tensor::create({_meta.nkvh * _meta.dh}, _meta.dtype, _device_type, _device_id);
-    _dummy_bias_voc = Tensor::create({_meta.voc}, _meta.dtype, _device_type, _device_id);
-
-    // dummy bias 必须显式清零，否则会把未初始化内存当作 bias 加进去，导致输出完全错误
-    auto zero_tensor = [](const tensor_t &t) {
-        std::vector<std::byte> zeros(t->numel() * t->elementSize(), std::byte{0});
-        t->load(zeros.data());
-    };
-    zero_tensor(_dummy_bias_hs);
-    zero_tensor(_dummy_bias_di);
-    zero_tensor(_dummy_bias_q);
-    zero_tensor(_dummy_bias_kv);
-    zero_tensor(_dummy_bias_voc);
 }
 
 Model::~Model() {
@@ -269,14 +256,9 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
     ensure_tensor(_k_flat, {seqlen, _meta.nkvh * _meta.dh}, _meta.dtype);
     ensure_tensor(_v_flat, {seqlen, _meta.nkvh * _meta.dh}, _meta.dtype);
 
-    // 处理可能为空的 bias：如果不存在，使用 dummy bias
-    tensor_t q_bias = (_weights.attn_q_b[layer_idx] && _weights.attn_q_b[layer_idx]->numel() > 0) ? _weights.attn_q_b[layer_idx] : _dummy_bias_q;
-    tensor_t k_bias = (_weights.attn_k_b[layer_idx] && _weights.attn_k_b[layer_idx]->numel() > 0) ? _weights.attn_k_b[layer_idx] : _dummy_bias_kv;
-    tensor_t v_bias = (_weights.attn_v_b[layer_idx] && _weights.attn_v_b[layer_idx]->numel() > 0) ? _weights.attn_v_b[layer_idx] : _dummy_bias_kv;
-
-    ops::linear(_q_flat, x_norm, _weights.attn_q_w[layer_idx], q_bias);
-    ops::linear(_k_flat, x_norm, _weights.attn_k_w[layer_idx], k_bias);
-    ops::linear(_v_flat, x_norm, _weights.attn_v_w[layer_idx], v_bias);
+    ops::linear(_q_flat, x_norm, _weights.attn_q_w[layer_idx], optional_bias(_weights.attn_q_b[layer_idx]));
+    ops::linear(_k_flat, x_norm, _weights.attn_k_w[layer_idx], optional_bias(_weights.attn_k_b[layer_idx]));
+    ops::linear(_v_flat, x_norm, _weights.attn_v_w[layer_idx], optional_bias(_weights.attn_v_b[layer_idx]));
 
     // Reshape: [seqlen, nh * dh] -> [seqlen, nh, dh]
     _q = _q_flat->view({seqlen, _meta.nh, _meta.dh});

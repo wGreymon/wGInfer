@@ -77,13 +77,6 @@ private:
     std::vector<tensor_t> _v_cache; // [nlayer] x [maxseq, nkvh, dh]
     size_t _cache_len;              // 当前 cache 长度
 
-    // Dummy bias tensors（用于没有 bias 的层，必须全零）
-    tensor_t _dummy_bias_hs;  // [hs] - 用于 o_proj, mlp_down, out_embed
-    tensor_t _dummy_bias_di;  // [di] - 用于 mlp_gate, mlp_up
-    tensor_t _dummy_bias_q;   // [nh * dh] - 用于 q_proj
-    tensor_t _dummy_bias_kv;  // [nkvh * dh] - 用于 k_proj, v_proj
-    tensor_t _dummy_bias_voc; // [voc] - 用于 out_embed
-
     // 临时张量（避免重复分配）
     tensor_t _x;             // 当前隐藏状态 [seqlen, hs]
     std::shared_ptr<core::StorageWorkspace> _norm_workspace;
