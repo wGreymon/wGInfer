@@ -84,6 +84,24 @@ def test_cuda_causal_boundary(qlen, kvlen, dtype_name):
     assert check_equal(out, expected, strict=True)
 
 
+def test_cuda_softmax_groups():
+    _, query = zero_tensor((1, 1, 1), "f32", "nvidia")
+    _, keys = zero_tensor((16, 1, 1), "f32", "nvidia")
+    _, values = zero_tensor((16, 1, 1), "f32", "nvidia")
+    expected, out = zero_tensor((1, 1, 1), "f32", "nvidia")
+    host_keys = torch.full((16,), -17.0, dtype=torch.float32)
+    host_keys[0] = 0
+    keys.load(host_keys.data_ptr())
+    host_values = torch.zeros(16, dtype=torch.float32)
+    host_values[0] = 1
+    query.load(host_values.data_ptr())
+    values.load(host_values.data_ptr())
+    Ops.self_attention(out, query, keys, values, 1.0)
+    # Adding exp(-17) to 1 rounds to 1. Summing eight such weights first adds three FP32 ULPs.
+    expected.fill_(1.0 / (1.0 + 3 * 2**-23))
+    assert check_equal(out, expected, strict=True)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -109,6 +127,8 @@ if __name__ == "__main__":
         testShapes.append((11, 3, 4, 1, 7, 9))  # Includes fully masked query rows.
         # Exercise the last head feature with partial query and KV tiles.
         testShapes.append((9, 19, 4, 2, 129, 11))
+        # One extra value column takes the 16-by-16 tile across the 48 KiB limit.
+        testShapes.extend([(17, 33, 4, 2, 128, 246), (17, 33, 4, 2, 128, 247)])
     allDtypePrec = [
         # type, atol, rtol
         ("f32", 1e-5, 1e-5),
@@ -134,5 +154,7 @@ if __name__ == "__main__":
         for dtype_name, _, _ in testDtypePrec:
             test_cuda_causal_boundary(12, 19, dtype_name)
             test_cuda_causal_boundary(21, 9, dtype_name)
+        if any(dtype_name == "f32" for dtype_name, _, _ in testDtypePrec):
+            test_cuda_softmax_groups()
 
     print("\033[92mTest passed!\033[0m\n")

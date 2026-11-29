@@ -7,6 +7,33 @@
 
 namespace {
 
+constexpr int softmax_group = 8;
+
+__device__ float update_softmax(float *scores, int count, float &row_max, float &row_sum) {
+    float next_max = row_max;
+    for (int i = 0; i < count; ++i) {
+        next_max = fmaxf(next_max, scores[i]);
+    }
+    if (!isfinite(next_max)) {
+        return -1.0f;
+    }
+
+    const float alpha = (row_sum == 0.0f) ? 0.0f : expf(row_max - next_max);
+    float group_sum = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        scores[i] = expf(scores[i] - next_max);
+        group_sum += scores[i];
+    }
+    row_max = next_max;
+    row_sum = alpha * row_sum + group_sum;
+    return alpha;
+}
+
+constexpr size_t shared_bytes(int q_rows, int kv_rows, size_t d, size_t dv) {
+    return sizeof(float) * ((q_rows + kv_rows) * (d + dv) + q_rows * kv_rows +
+                            q_rows * (kv_rows / softmax_group + 1));
+}
+
 template <typename T, int BLOCK_Q, int BLOCK_KV>
 __global__ void flash_attention_kernel(T *__restrict__ out,
                                        const T *__restrict__ q,
@@ -55,8 +82,9 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     float *o_shared = smem + offset;
     offset += BLOCK_Q * dv;
 
+    static_assert(BLOCK_KV % softmax_group == 0);
     float *rescale_shared = smem + offset;
-    offset += BLOCK_Q;
+    offset += BLOCK_Q * (BLOCK_KV / softmax_group);
 
     float *l_shared = smem + offset;
 
@@ -122,30 +150,18 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         __syncthreads();
 
         if (row < q_block_len) {
-            float l_old = l_shared[row];
-            float m_ij = -INFINITY;
-            const size_t score_row = row * BLOCK_KV;
-
-            for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
-                m_ij = fmaxf(m_ij, s_shared[score_row + kv_idx]);
-            }
-
-            const float m_new = fmaxf(row_max, m_ij);
-            if (isfinite(m_new)) {
-                const float alpha = (l_old == 0.0f) ? 0.0f : expf(row_max - m_new);
-                float p_sum = 0.0f;
-                for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
-                    const float p_ij = expf(s_shared[score_row + kv_idx] - m_new);
-                    s_shared[score_row + kv_idx] = p_ij;
-                    p_sum += p_ij;
+            float row_sum = l_shared[row];
+            // Keep FP32 merges in groups of eight, independent of the staging tile.
+            for (int first = 0; first < BLOCK_KV; first += softmax_group) {
+                const int count = min(softmax_group, static_cast<int>(kv_block_len) - first);
+                if (count <= 0) {
+                    break;
                 }
-                row_max = m_new;
-                l_shared[row] = alpha * l_old + p_sum;
-                rescale_shared[row] = alpha;
-            } else {
-                // No finite maximum yet. Leave this row's accumulator untouched.
-                rescale_shared[row] = -1.0f;
+                float *scores = s_shared + row * BLOCK_KV + first;
+                rescale_shared[(first / softmax_group) * BLOCK_Q + row] =
+                    update_softmax(scores, count, row_max, row_sum);
             }
+            l_shared[row] = row_sum;
         }
         __syncthreads();
 
@@ -153,15 +169,19 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         for (size_t idx = static_cast<size_t>(tid); idx < q_block_len * dv; idx += num_threads) {
             const size_t q_idx = idx / dv;
             const size_t vd = idx % dv;
-            const float alpha = rescale_shared[q_idx];
-            if (alpha < 0.0f) {
-                continue;
-            }
-            float acc = alpha * o_shared[idx];
             const ptrdiff_t row_keys = min(first_row_keys + static_cast<ptrdiff_t>(q_idx),
                                            static_cast<ptrdiff_t>(kv_block_len));
-            for (ptrdiff_t kv_idx = 0; kv_idx < row_keys; ++kv_idx) {
-                acc += s_shared[q_idx * BLOCK_KV + kv_idx] * v_shared[kv_idx * dv + vd];
+            float acc = o_shared[idx];
+            for (int first = 0; first < row_keys; first += softmax_group) {
+                const float alpha = rescale_shared[(first / softmax_group) * BLOCK_Q + q_idx];
+                if (alpha < 0.0f) {
+                    continue;
+                }
+                acc *= alpha;
+                const int end = min(first + softmax_group, static_cast<int>(row_keys));
+                for (int kv_idx = first; kv_idx < end; ++kv_idx) {
+                    acc += s_shared[q_idx * BLOCK_KV + kv_idx] * v_shared[kv_idx * dv + vd];
+                }
             }
             o_shared[idx] = acc;
         }
@@ -194,16 +214,17 @@ static void launch_flash_attention(std::byte *attn_val,
                                    size_t dv,
                                    size_t total_len,
                                    float scale) {
-    // Keep shared-memory usage below common 48KB limits for larger head dimensions
-    constexpr int block_q = 4;
-    constexpr int block_kv = 8;
-    constexpr int block_size = 128;
-    static_assert(block_q <= block_size, "Each query row needs a softmax thread");
+    // Wide heads may only fit the smaller tile in the default dynamic shared-memory budget.
+    constexpr size_t shared_limit = 48 * 1024;
+    const size_t large_bytes = shared_bytes(16, 16, d, dv);
+    const bool large_tile = large_bytes <= shared_limit;
+    const int block_q = large_tile ? 16 : 4;
+    const int block_size = (d >= 128 || dv >= 128) ? 512 : 256;
     const dim3 grid_dim(CEIL(seqlen, static_cast<size_t>(block_q)), nhead, 1);
-    const size_t smem_bytes = sizeof(float) * (block_q * d + block_kv * d + block_kv * dv +
-                                               block_q * block_kv + block_q * dv + 2 * block_q);
+    const size_t smem_bytes = large_tile ? large_bytes : shared_bytes(4, 8, d, dv);
+    auto kernel = large_tile ? flash_attention_kernel<T, 16, 16> : flash_attention_kernel<T, 4, 8>;
 
-    flash_attention_kernel<T, block_q, block_kv><<<grid_dim, block_size, smem_bytes>>>(
+    kernel<<<grid_dim, block_size, smem_bytes>>>(
         reinterpret_cast<T *>(attn_val),
         reinterpret_cast<const T *>(q),
         reinterpret_cast<const T *>(k),
