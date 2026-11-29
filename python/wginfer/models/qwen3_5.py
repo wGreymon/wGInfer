@@ -553,6 +553,8 @@ class Qwen3_5:
         top_k: int = 1,
         top_p: float = 1.0,
         temperature: float = 1.0,
+        *,
+        ignore_eos: bool = False,
     ) -> list[int]:
         self._ensure_runtime_ready()
 
@@ -574,7 +576,7 @@ class Qwen3_5:
         output_tokens.append(next_token)
 
         for _ in range(max_new_tokens - 1):
-            if next_token == self.meta.end_token:
+            if not ignore_eos and next_token == self.meta.end_token:
                 break
             next_token = int(
                 self.runtime_model.infer(
@@ -595,6 +597,8 @@ class Qwen3_5:
         top_k: int = 1,
         top_p: float = 1.0,
         temperature: float = 1.0,
+        *,
+        ignore_eos: bool = False,
     ):
         self._ensure_runtime_ready()
         output_tokens = list(inputs)
@@ -616,7 +620,7 @@ class Qwen3_5:
         yield next_token
 
         for _ in range(max_new_tokens - 1):
-            if next_token == self.meta.end_token:
+            if not ignore_eos and next_token == self.meta.end_token:
                 break
             next_token = int(
                 self.runtime_model.infer(

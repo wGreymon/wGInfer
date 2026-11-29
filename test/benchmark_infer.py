@@ -3,11 +3,12 @@ import io
 import json
 import logging
 import os
-from pathlib import Path
 import statistics
 import subprocess
 import sys
 import time
+from functools import partial
+from pathlib import Path
 
 import torch
 import wginfer
@@ -86,21 +87,34 @@ def sync_wginfer(device_name):
     RuntimeAPI(wginfer_device(device_name)).device_synchronize()
 
 
-def build_input_ids(tokenizer, prompt):
+def build_input_ids(tokenizer, prompt, input_tokens=None):
     text = tokenizer.apply_chat_template(
         conversation=[{"role": "user", "content": prompt}],
         add_generation_prompt=True,
         tokenize=False,
     )
-    return tokenizer.encode(text)
+    if input_tokens is None:
+        return tokenizer.encode(text)
+
+    # Keep the chat template and generation marker, sizing only the user content.
+    prefix, suffix = text.split(prompt, 1)
+    prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+    suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
+    template_tokens = len(prefix_ids) + len(suffix_ids)
+    if input_tokens < template_tokens:
+        raise ValueError(f"--input-tokens must be at least {template_tokens} for this chat template")
+    content = tokenizer.encode(prompt + "\n", add_special_tokens=False)
+    copies, tail = divmod(input_tokens - template_tokens, len(content))
+    return prefix_ids + content * copies + content[:tail] + suffix_ids
 
 
-def build_cases(tokenizer, prompt_names, max_new_tokens_list):
+def build_cases(tokenizer, prompt_names, max_new_tokens_list, input_tokens=None):
+    prompts = {name: build_input_ids(tokenizer, PROMPTS[name], input_tokens) for name in prompt_names}
     return [
         {
             "prompt_name": prompt_name,
             "max_new_tokens": max_new_tokens,
-            "input_ids": build_input_ids(tokenizer, PROMPTS[prompt_name]),
+            "input_ids": prompts[prompt_name],
         }
         for prompt_name in prompt_names
         for max_new_tokens in max_new_tokens_list
@@ -118,9 +132,11 @@ def build_case_order(prompt_names, max_new_tokens_list):
     ]
 
 
-def run_torch_case(tokenizer, model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name):
+def run_torch_case(tokenizer, model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name,
+                   ignore_eos=False):
     inputs = torch.tensor(input_ids, dtype=torch.int64, device=model.device).unsqueeze(0)
     attention_mask = torch.ones_like(inputs)
+    stop_options = {"eos_token_id": None} if ignore_eos else {}
 
     sync_torch(device_name)
     start = time.perf_counter()
@@ -133,13 +149,14 @@ def run_torch_case(tokenizer, model, input_ids, max_new_tokens, top_k, top_p, te
             top_p=top_p,
             temperature=temperature,
             pad_token_id=tokenizer.eos_token_id,
+            **stop_options,
         )
     sync_torch(device_name)
     out_tokens = outputs[0].tolist()
     return time.perf_counter() - start, len(out_tokens) - len(input_ids)
 
 
-def run_wginfer_case(model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name):
+def run_wginfer_case(model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name, ignore_eos=False):
     sync_wginfer(device_name)
     start = time.perf_counter()
     out_tokens = model.generate(
@@ -148,66 +165,32 @@ def run_wginfer_case(model, input_ids, max_new_tokens, top_k, top_p, temperature
         top_k=top_k,
         top_p=top_p,
         temperature=temperature,
+        ignore_eos=ignore_eos,
     )
     sync_wginfer(device_name)
     return time.perf_counter() - start, len(out_tokens) - len(input_ids)
 
 
-def benchmark_backend(backend, tokenizer, model, cases, warmup, repeat, top_k, top_p, temperature, device_name):
+def benchmark_backend(backend, tokenizer, model, cases, warmup, repeat, top_k, top_p, temperature, device_name,
+                      ignore_eos=False):
+    run_case = partial(run_torch_case, tokenizer, model) if backend == "torch" else partial(run_wginfer_case, model)
     rows = {}
     for case in cases:
-        for _ in range(warmup):
-            if backend == "torch":
-                run_torch_case(
-                    tokenizer,
-                    model,
-                    case["input_ids"],
-                    case["max_new_tokens"],
-                    top_k,
-                    top_p,
-                    temperature,
-                    device_name,
-                )
-            else:
-                run_wginfer_case(
-                    model,
-                    case["input_ids"],
-                    case["max_new_tokens"],
-                    top_k,
-                    top_p,
-                    temperature,
-                    device_name,
-                )
-
         latencies = []
         generated = []
-        for _ in range(repeat):
-            if backend == "torch":
-                elapsed, new_tokens = run_torch_case(
-                    tokenizer,
-                    model,
-                    case["input_ids"],
-                    case["max_new_tokens"],
-                    top_k,
-                    top_p,
-                    temperature,
-                    device_name,
-                )
-            else:
-                elapsed, new_tokens = run_wginfer_case(
-                    model,
-                    case["input_ids"],
-                    case["max_new_tokens"],
-                    top_k,
-                    top_p,
-                    temperature,
-                    device_name,
-                )
-            latencies.append(elapsed)
-            generated.append(new_tokens)
+        for trial in range(warmup + repeat):
+            elapsed, new_tokens = run_case(
+                case["input_ids"], case["max_new_tokens"], top_k, top_p, temperature, device_name, ignore_eos
+            )
+            if ignore_eos and new_tokens != case["max_new_tokens"]:
+                raise RuntimeError(f"{backend} returned {new_tokens} tokens, expected {case['max_new_tokens']}")
+            if trial >= warmup:
+                latencies.append(elapsed)
+                generated.append(new_tokens)
 
         mean_s = statistics.mean(latencies)
         rows[(case["prompt_name"], case["max_new_tokens"])] = {
+            "input_tokens": len(case["input_ids"]),
             "mean_ms": mean_s * 1000.0,
             "mean_new_tokens": statistics.mean(generated),
             "tokens_per_sec": statistics.mean(generated) / mean_s if mean_s > 0 else 0.0,
@@ -217,8 +200,9 @@ def benchmark_backend(backend, tokenizer, model, cases, warmup, repeat, top_k, t
 
 def print_report(cases, torch_rows, wginfer_rows):
     print("\n=== Torch vs wGInfer Inference Benchmark ===")
-    print("| Case | Torch mean(ms) | Torch tok/s | wGInfer mean(ms) | wGInfer tok/s | speedup |")
-    print("|---|---:|---:|---:|---:|---:|")
+    print("| Case | Input tokens | Torch out (mean) | Torch mean(ms) | Torch tok/s | "
+          "wGInfer out (mean) | wGInfer mean(ms) | wGInfer tok/s | speedup |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     torch_total_tokens = 0.0
     wginfer_total_tokens = 0.0
@@ -232,8 +216,10 @@ def print_report(cases, torch_rows, wginfer_rows):
         speedup = torch_row["mean_ms"] / wginfer_row["mean_ms"] if wginfer_row["mean_ms"] > 0 else 0.0
 
         print(
-            f"| {case['prompt_name']}/{case['max_new_tokens']} | {torch_row['mean_ms']:.2f} | {torch_row['tokens_per_sec']:.2f} | "
-            f"{wginfer_row['mean_ms']:.2f} | {wginfer_row['tokens_per_sec']:.2f} | {speedup:.2f}x |"
+            f"| {case['prompt_name']}/{case['max_new_tokens']} | {torch_row['input_tokens']} | "
+            f"{torch_row['mean_new_tokens']:g} | {torch_row['mean_ms']:.2f} | {torch_row['tokens_per_sec']:.2f} | "
+            f"{wginfer_row['mean_new_tokens']:g} | {wginfer_row['mean_ms']:.2f} | "
+            f"{wginfer_row['tokens_per_sec']:.2f} | {speedup:.2f}x |"
         )
 
         torch_total_tokens += torch_row["mean_new_tokens"]
@@ -280,42 +266,18 @@ def run_backend_only(args):
 
     if args.backend_only == "torch":
         tokenizer, model = load_hf_model(args.model, args.device)
-        cases = build_cases(tokenizer, prompt_names, max_new_tokens_list)
-        rows = benchmark_backend(
-            "torch",
-            tokenizer,
-            model,
-            cases,
-            args.warmup,
-            args.repeat,
-            args.top_k,
-            args.top_p,
-            args.temperature,
-            args.device,
-        )
-        print(RESULT_JSON_PREFIX + json.dumps(build_result_payload(normalize_rows_for_json(rows)), ensure_ascii=False))
-        return
-
-    if args.backend_only == "wginfer":
+    elif args.backend_only == "wginfer":
         tokenizer, model_path = load_tokenizer_only(args.model)
         model = load_wginfer_model(model_path, args.device, args.model_type)
-        cases = build_cases(tokenizer, prompt_names, max_new_tokens_list)
-        rows = benchmark_backend(
-            "wginfer",
-            tokenizer,
-            model,
-            cases,
-            args.warmup,
-            args.repeat,
-            args.top_k,
-            args.top_p,
-            args.temperature,
-            args.device,
-        )
-        print(RESULT_JSON_PREFIX + json.dumps(build_result_payload(normalize_rows_for_json(rows)), ensure_ascii=False))
-        return
+    else:
+        raise ValueError(f"Unknown backend_only value: {args.backend_only}")
 
-    raise ValueError(f"Unknown backend_only value: {args.backend_only}")
+    cases = build_cases(tokenizer, prompt_names, max_new_tokens_list, args.input_tokens)
+    rows = benchmark_backend(
+        args.backend_only, tokenizer, model, cases, args.warmup, args.repeat,
+        args.top_k, args.top_p, args.temperature, args.device, args.ignore_eos,
+    )
+    print(RESULT_JSON_PREFIX + json.dumps(build_result_payload(normalize_rows_for_json(rows)), ensure_ascii=False))
 
 
 def run_backend_subprocess(args, backend, model_path):
@@ -345,7 +307,12 @@ def run_backend_subprocess(args, backend, model_path):
         "--model",
         str(model_path),
     ]
+    if args.input_tokens is not None:
+        cmd.extend(["--input-tokens", str(args.input_tokens)])
+    if args.ignore_eos:
+        cmd.append("--ignore-eos")
 
+    print(f"Running {backend} benchmark...", flush=True)
     completed = subprocess.run(cmd, text=True, capture_output=True)
     if completed.returncode != 0:
         raise RuntimeError(
@@ -370,7 +337,9 @@ def main():
     parser.add_argument("--model-type", default="qwen2", choices=wginfer.models.supported_model_types(), type=str)
     parser.add_argument("--device", default="nvidia", choices=["cpu", "nvidia", "metax"], type=str)
     parser.add_argument("--prompts", default="short,medium,long", type=str)
+    parser.add_argument("--input-tokens", type=int, help="Exact token count for each prompt, including its chat template")
     parser.add_argument("--max-new-tokens", default="32,64,128", type=str)
+    parser.add_argument("--ignore-eos", action="store_true", help="Generate the full output budget on both backends")
     parser.add_argument("--warmup", default=2, type=int)
     parser.add_argument("--repeat", default=3, type=int)
     parser.add_argument("--top-k", default=1, type=int)
@@ -378,6 +347,8 @@ def main():
     parser.add_argument("--temperature", default=1.0, type=float)
     parser.add_argument("--backend-only", choices=["torch", "wginfer"], default=None)
     args = parser.parse_args()
+    if args.input_tokens is not None and args.input_tokens < 1:
+        parser.error("--input-tokens must be positive")
 
     if args.backend_only is not None:
         run_backend_only(args)

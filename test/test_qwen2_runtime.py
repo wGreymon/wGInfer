@@ -70,6 +70,16 @@ def check_cache_and_generation(reference, engine):
     assert engine.generate(prompt, **options) == prompt + expected
     assert list(engine.generate_stream(prompt, **options)) == expected
 
+    # Make the first prediction EOS to exercise both stopping policies.
+    saved_eos = meta.end_token
+    meta.end_token = expected[0]
+    try:
+        assert list(engine.generate_stream(prompt, **options)) == expected[:1]
+        fixed_options = dict(options, max_new_tokens=len(expected), ignore_eos=True)
+        assert engine.generate(prompt, **fixed_options) == prompt + expected
+    finally:
+        meta.end_token = saved_eos
+
     # Sampling also consumes just the final row of a multi-token prefill.
     prompt = prompt_tokens(8)
     candidates = reference(torch.tensor([prompt]), use_cache=False).logits[0, -1].topk(2).indices.tolist()

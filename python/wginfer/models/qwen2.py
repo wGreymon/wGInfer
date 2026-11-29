@@ -255,8 +255,11 @@ class Qwen2:
         top_k: int = 1,
         top_p: float = 0.8,
         temperature: float = 0.8,
+        *,
+        ignore_eos: bool = False,
     ):
-        return list(inputs) + list(self.generate_stream(inputs, max_new_tokens, top_k, top_p, temperature))
+        generated = self.generate_stream(inputs, max_new_tokens, top_k, top_p, temperature, ignore_eos=ignore_eos)
+        return list(inputs) + list(generated)
 
     def generate_stream(
         self,
@@ -265,6 +268,8 @@ class Qwen2:
         top_k: int = 1,
         top_p: float = 1.0,
         temperature: float = 1.0,
+        *,
+        ignore_eos: bool = False,
     ):
         with self._generation_request() as request:
             if len(inputs) == 0:
@@ -274,6 +279,6 @@ class Qwen2:
             for _ in range(limit):
                 token = request.infer(tokens, int(top_k), float(top_p), float(temperature))
                 yield token
-                if token == self.meta.end_token:
+                if not ignore_eos and token == self.meta.end_token:
                     break
                 tokens = [token]
