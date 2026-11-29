@@ -88,8 +88,9 @@ void PyOps::gated_rms_norm(
 
 void PyOps::rearrange(
     const std::shared_ptr<PyTensor> &out,
-    const std::shared_ptr<PyTensor> &inp) {
-    wginfer::ops::rearrange(out->tensor(), inp->tensor());
+    const std::shared_ptr<PyTensor> &inp,
+    std::uintptr_t stream) {
+    wginfer::ops::rearrange(*out->tensor(), *inp->tensor(), reinterpret_cast<wginferStream_t>(stream));
 }
 
 void PyOps::rms_norm(

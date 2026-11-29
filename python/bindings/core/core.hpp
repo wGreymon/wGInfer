@@ -38,6 +38,7 @@ public:
     void debug() const;
     void load(std::uintptr_t src_addr) const;
     bool is_contiguous() const;
+    std::shared_ptr<PyTensor> contiguous(std::uintptr_t stream) const;
     size_t numel() const;
     std::shared_ptr<PyTensor> view(pybind11::args args) const;
     std::shared_ptr<PyTensor> permute(pybind11::args args) const;
@@ -116,7 +117,8 @@ public:
         float eps);
     static void rearrange(
         const std::shared_ptr<PyTensor> &out,
-        const std::shared_ptr<PyTensor> &inp);
+        const std::shared_ptr<PyTensor> &inp,
+        std::uintptr_t stream);
     static void rms_norm(
         const std::shared_ptr<PyTensor> &out,
         const std::shared_ptr<PyTensor> &inp,

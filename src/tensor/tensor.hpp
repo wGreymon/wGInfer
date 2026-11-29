@@ -64,8 +64,11 @@ public:
     // Load data from host memory
     void load(const void *src);
 
-    // Challenging features
+    // A contiguous view shares storage and offset. Otherwise copy on stream.
     tensor_t contiguous() const;
+    tensor_t contiguous(wginferStream_t stream) const;
+
+    // Challenging features
     tensor_t reshape(const std::vector<size_t> &shape) const;
     tensor_t to(wginferDeviceType_t device_type, int device = -1) const;
 };

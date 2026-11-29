@@ -1,4 +1,5 @@
 #include "tensor.hpp"
+#include "../ops/rearrange/op.hpp"
 
 #include "../utils.hpp"
 
@@ -324,8 +325,18 @@ void Tensor::load(const void *src) {
 
 
 tensor_t Tensor::contiguous() const {
-    TO_BE_IMPLEMENTED();
-    return std::shared_ptr<Tensor>(new Tensor(_meta, _storage));
+    return contiguous(nullptr);
+}
+
+tensor_t Tensor::contiguous(wginferStream_t stream) const {
+    if (isContiguous()) {
+        return tensor_t(new Tensor(_meta, _storage, _offset));
+    }
+    auto meta = contiguousMeta(shape(), dtype());
+    auto storage = _storage->allocateLike(numel() * elementSize());
+    auto out = tensor_t(new Tensor(std::move(meta), std::move(storage)));
+    ops::rearrange(*out, *this, stream);
+    return out;
 }
 
 tensor_t Tensor::reshape(const std::vector<size_t> &shape) const {

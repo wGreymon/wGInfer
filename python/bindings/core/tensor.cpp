@@ -93,6 +93,10 @@ bool PyTensor::is_contiguous() const {
     return tensor_->isContiguous();
 }
 
+std::shared_ptr<PyTensor> PyTensor::contiguous(std::uintptr_t stream) const {
+    return std::make_shared<PyTensor>(tensor_->contiguous(reinterpret_cast<wginferStream_t>(stream)));
+}
+
 size_t PyTensor::numel() const {
     return tensor_->numel();
 }

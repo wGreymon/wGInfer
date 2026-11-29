@@ -129,6 +129,8 @@ void bind_tensor(py::module_ &m) {
         .def("debug", &PyTensor::debug)
         .def("load", &PyTensor::load, py::arg("src"))
         .def("is_contiguous", &PyTensor::is_contiguous)
+        .def("contiguous", &PyTensor::contiguous, py::arg("stream") = 0,
+             "Share a contiguous view or materialize it on the supplied stream.")
         .def("numel", &PyTensor::numel)
         .def("view", &PyTensor::view)
         .def("permute", &PyTensor::permute)
@@ -193,7 +195,7 @@ void bind_ops(py::module_ &m) {
             py::arg("gate"),
             py::arg("weight"),
             py::arg("eps"))
-        .def_static("rearrange", &PyOps::rearrange, py::arg("out"), py::arg("inp"))
+        .def_static("rearrange", &PyOps::rearrange, py::arg("out"), py::arg("inp"), py::arg("stream") = 0)
         .def_static("rms_norm", &PyOps::rms_norm, py::arg("out"), py::arg("inp"), py::arg("weight"), py::arg("eps"))
         .def_static("rope", &PyOps::rope, py::arg("out"), py::arg("inp"), py::arg("pos_ids"), py::arg("theta"))
         .def_static(
