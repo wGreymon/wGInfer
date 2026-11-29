@@ -102,6 +102,26 @@ def test_cuda_softmax_groups():
     assert check_equal(out, expected, strict=True)
 
 
+def test_cuda_decode_softmax_merge():
+    # Only the first and last tiles contribute appreciably. The last has a single key.
+    length = 8193
+    _, query = zero_tensor((1, 1, 1), "f32", "nvidia")
+    _, keys = zero_tensor((length, 1, 1), "f32", "nvidia")
+    _, values = zero_tensor((length, 1, 1), "f32", "nvidia")
+    expected, out = zero_tensor((1, 1, 1), "f32", "nvidia")
+    unit_query = torch.ones(1)
+    query.load(unit_query.data_ptr())
+    scores = torch.full((length,), -1000.0)
+    scores[0], scores[-1] = 999.0, 1000.0
+    data = torch.zeros(length)
+    data[0], data[-1] = 4.0, -3.0
+    keys.load(scores.data_ptr())
+    values.load(data.data_ptr())
+    Ops.self_attention(out, query, keys, values, 1.0)
+    expected.fill_(scores.double().softmax(0).dot(data.double()).item())
+    assert check_equal(out, expected, atol=1e-6, rtol=1e-6)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -156,5 +176,6 @@ if __name__ == "__main__":
             test_cuda_causal_boundary(21, 9, dtype_name)
         if any(dtype_name == "f32" for dtype_name, _, _ in testDtypePrec):
             test_cuda_softmax_groups()
+            test_cuda_decode_softmax_merge()
 
     print("\033[92mTest passed!\033[0m\n")

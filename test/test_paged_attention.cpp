@@ -33,8 +33,8 @@ static std::vector<T> readTensor(const tensor_t &tensor) {
 
 template <typename T>
 static void checkAttention(wginferDeviceType_t device, wginferDataType_t dtype, double tolerance,
-                           size_t heads, size_t kv_heads, size_t d, size_t dv, size_t page_size) {
-    const size_t total = 5 * page_size - 1, rows = 18;
+                           size_t heads, size_t kv_heads, size_t d, size_t dv, size_t page_size, size_t rows = 18) {
+    const size_t total = 5 * page_size - 1;
     auto pool = std::make_shared<KVPagePool>(KVCacheSpec{1, kv_heads, d, dv, dtype, device, 0}, page_size, 7);
     KVPageTable a(pool), b(pool);
     KVPageTable::Reservation(&a, page_size).commit();
@@ -120,5 +120,8 @@ int main() {
                 checkAttention<bf16_t>(device, WGINFER_DTYPE_BF16, 4e-3, heads, kv_heads, d, dv, page_size);
             }
         }
+        // Single-query tiles span fragmented pages and end in a partial tile.
+        checkAttention<float>(device, WGINFER_DTYPE_F32, 1e-5, 6, 2, 37, 133, 65, 1);
+        checkAttention<bf16_t>(device, WGINFER_DTYPE_BF16, 4e-3, 4, 1, 128, 128, 64, 1);
     }
 }
