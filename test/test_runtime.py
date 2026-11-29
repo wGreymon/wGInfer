@@ -1,3 +1,5 @@
+from unittest import TestCase
+
 import torch
 from test_utils import *
 from wginfer.core import MemcpyKind
@@ -53,6 +55,28 @@ def test_memcpy(api, size_bytes: int):
     )
 
     torch.testing.assert_close(a, b)
+
+
+def test_gpu_copy_errors(device_name):
+    if device_name == "cpu":
+        return
+    device = wginfer_device(device_name)
+    api = RuntimeAPI(device)
+    if api.get_device_count() == 0:
+        return
+    device_tensor = Tensor((1,), dtype=DataType.F32, device=device)
+    host = torch.tensor([3.0])
+    for asynchronous in (False, True):
+        with TestCase().assertRaises(RuntimeError):
+            if asynchronous:
+                api.memcpy_async(0, host.data_ptr(), 4, MemcpyKind.H2D, 0)
+            else:
+                api.memcpy_sync(0, host.data_ptr(), 4, MemcpyKind.H2D)
+        device_tensor.load(host.data_ptr())
+        Ops.add(device_tensor, device_tensor, device_tensor)
+        result = torch.empty_like(host)
+        api.memcpy_sync(result.data_ptr(), device_tensor.data_ptr(), 4, MemcpyKind.D2H)
+        assert result.item() == 6.0
 
 
 def test_stream_synchronize(device_name: str = "cpu"):
@@ -158,6 +182,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia", "metax"], type=str)
     args = parser.parse_args()
     test_basic_runtime_api(args.device)
+    test_gpu_copy_errors(args.device)
     test_stream_synchronize(args.device)
     test_event_orders_buffer_reuse(args.device)
     

@@ -94,13 +94,21 @@ static cudaMemcpyKind toCudaMemcpyKind(wginferMemcpyKind_t kind) {
     }
 }
 
+static void checkCopyStatus(cudaError_t status) {
+    if (status != cudaSuccess && cudaPeekAtLastError() == status) {
+        // The copy reports this error to its caller. A later kernel checks its own launch.
+        (void)cudaGetLastError();
+    }
+    CUDA_CHECK(status);
+}
+
 void memcpySync(void *dst, const void *src, size_t size, wginferMemcpyKind_t kind) {
-    cudaMemcpy(dst, src, size, toCudaMemcpyKind(kind));
+    checkCopyStatus(cudaMemcpy(dst, src, size, toCudaMemcpyKind(kind)));
 }
 
 void memcpyAsync(void *dst, const void *src, size_t size, wginferMemcpyKind_t kind, wginferStream_t stream) {
     cudaStream_t s = stream ? (cudaStream_t)stream : (cudaStream_t)0;
-    cudaMemcpyAsync(dst, src, size, toCudaMemcpyKind(kind), s);
+    checkCopyStatus(cudaMemcpyAsync(dst, src, size, toCudaMemcpyKind(kind), s));
 }
 
 wginferEvent_t createEvent() {

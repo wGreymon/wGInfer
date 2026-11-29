@@ -95,13 +95,20 @@ void freeHost(void *ptr) {
     std::free(ptr);
 }
 
+static void checkCopyStatus(mcError_t status, const char *operation) {
+    if (status != mcSuccess && mcPeekAtLastError() == status) {
+        (void)mcGetLastError();
+    }
+    checkStatus(status, operation);
+}
+
 void memcpySync(void *dst, const void *src, size_t size, wginferMemcpyKind_t kind) {
-    mcMemcpy(dst, src, size, toMcMemcpyKind(kind));
+    checkCopyStatus(mcMemcpy(dst, src, size, toMcMemcpyKind(kind)), "mcMemcpy");
 }
 
 void memcpyAsync(void *dst, const void *src, size_t size, wginferMemcpyKind_t kind, wginferStream_t stream) {
     mcStream_t s = stream ? reinterpret_cast<mcStream_t>(stream) : (mcStream_t)0;
-    mcMemcpyAsync(dst, src, size, toMcMemcpyKind(kind), s);
+    checkCopyStatus(mcMemcpyAsync(dst, src, size, toMcMemcpyKind(kind), s), "mcMemcpyAsync");
 }
 
 wginferEvent_t createEvent() {
