@@ -123,5 +123,8 @@ int main() {
         // Single-query tiles span fragmented pages and end in a partial tile.
         checkAttention<float>(device, WGINFER_DTYPE_F32, 1e-5, 6, 2, 37, 133, 65, 1);
         checkAttention<bf16_t>(device, WGINFER_DTYPE_BF16, 4e-3, 4, 1, 128, 128, 64, 1);
+        // Long prefill with cached history, a partial query tile and unequal K/V widths.
+        checkAttention<fp16_t>(device, WGINFER_DTYPE_F16, 5e-4, 2, 2, 32, 48, 65, 257);
+        checkAttention<bf16_t>(device, WGINFER_DTYPE_BF16, 4e-3, 4, 2, 64, 32, 64, 257);
     }
 }

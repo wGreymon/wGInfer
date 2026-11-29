@@ -393,6 +393,10 @@ void self_attention(std::byte *attn_val,
     if (seqlen == 0 || nhead == 0 || nkvhead == 0 || d == 0 || dv == 0 || total_len == 0) {
         return;
     }
+    if (seqlen >= 256 && try_prefill_attention(attn_val, q, k, v, type, seqlen, nhead, nkvhead,
+                                              d, dv, total_len, scale, page_ids, page_size)) {
+        return;
+    }
 
     auto launch = [&](auto *typed) {
         using T = std::remove_pointer_t<decltype(typed)>;

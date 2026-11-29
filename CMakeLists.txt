@@ -16,13 +16,14 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(WGINFER_ENABLE_NVIDIA)
+    # Keep the SM 75 kernels and include the SM 80 Tensor Core prefill path in default builds.
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+        set(CMAKE_CUDA_ARCHITECTURES "75;80" CACHE STRING "CUDA architectures to build")
+    endif()
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 75 CACHE STRING "CUDA architectures to build" FORCE)
-    endif()
 endif()
 
 function(wginfer_target_defaults target_name)

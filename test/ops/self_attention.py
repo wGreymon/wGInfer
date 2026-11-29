@@ -122,6 +122,21 @@ def test_cuda_decode_softmax_merge():
     assert check_equal(out, expected, atol=1e-6, rtol=1e-6)
 
 
+def test_cuda_prefill_causal_boundary(dtype_name):
+    # Each poisoned value becomes visible at a different position in the query tile.
+    qlen, kvlen = 257, 274
+    _, zeros = zero_tensor((kvlen, 1, 32), dtype_name, "nvidia")
+    expected, out = zero_tensor((qlen, 1, 48), dtype_name, "nvidia")
+    _, values = zero_tensor((kvlen, 1, 48), dtype_name, "nvidia")
+    host = torch.zeros((kvlen, 1, 48), dtype=expected.dtype)
+    for column, key in enumerate((64, 257)):
+        host[key, 0, column] = torch.inf
+        expected[key - (kvlen - qlen):, 0, column] = torch.inf
+    values.load(host.data_ptr())
+    Ops.self_attention(out, zeros.slice(0, 0, qlen), zeros, values, 1.0)
+    assert check_equal(out, expected, strict=True)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -174,6 +189,8 @@ if __name__ == "__main__":
         for dtype_name, _, _ in testDtypePrec:
             test_cuda_causal_boundary(12, 19, dtype_name)
             test_cuda_causal_boundary(21, 9, dtype_name)
+            if dtype_name in ("f16", "bf16"):
+                test_cuda_prefill_causal_boundary(dtype_name)
         if any(dtype_name == "f32" for dtype_name, _, _ in testDtypePrec):
             test_cuda_softmax_groups()
             test_cuda_decode_softmax_merge()

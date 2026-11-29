@@ -6,6 +6,10 @@
 
 namespace wginfer::ops::nvidia {
 
+bool try_prefill_attention(std::byte *out, const std::byte *q, const std::byte *k, const std::byte *v,
+                           wginferDataType_t dtype, size_t queries, size_t heads, size_t kv_heads,
+                           size_t d, size_t dv, size_t keys, float scale, const int32_t *pages, size_t page_size);
+
 void self_attention(std::byte *attn_val,
                     const std::byte *q,
                     const std::byte *k,
