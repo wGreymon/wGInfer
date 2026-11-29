@@ -11,7 +11,7 @@ int main() {
 
     // With no decoder blocks and identity embeddings the largest logit on each row is its input ID.
     const ModelMeta meta{WGINFER_DTYPE_F32, 0, 4, 1, 1, 4, 8, 16, 4, 1e-6f, 10000.0f, 3};
-    Model model(meta, WGINFER_DEVICE_CPU, 0);
+    Model model(meta, WGINFER_DEVICE_CPU, 0, 2);
     std::array<float, 16> identity{};
     for (size_t i = 0; i < 4; ++i) {
         identity[i * 4 + i] = 1.0f;
@@ -31,7 +31,12 @@ int main() {
     for (size_t count : {1, 4, 2}) {
         token = model.infer(&token, 1);
         const size_t history = model.kv_cache_stats().cached_tokens;
+        const size_t free_pages = model.kv_pool()->freePages();
         auto logits = model.forward(parent->slice(0, 1, count + 1), count, history + count);
+        if (model.kv_cache_stats().cached_tokens != history || model.kv_pool()->freePages() != free_pages) {
+            std::fputs("Full-logits forward committed temporary KV pages\n", stderr);
+            return 1;
+        }
         if (std::memcmp(parent->data(), original.data(), parent->numel() * parent->elementSize()) != 0) {
             std::fputs("forward overwrote caller-owned token IDs\n", stderr);
             return 1;

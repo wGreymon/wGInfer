@@ -131,6 +131,79 @@ def check_request_isolation(reference, engine):
     assert list(right) == gold_b[1:]
 
 
+@torch.inference_mode()
+def check_paged_requests(reference, device):
+    with tempfile.TemporaryDirectory() as directory:
+        reference.save_pretrained(directory)
+        engine = create_model("qwen2", directory, device, kv_page_size=4, kv_pool_pages=4)
+        dense = create_model("qwen2", directory, device, kv_page_size=0)
+    assert dense.model.kv_pool_stats()["total_pages"] == 0
+    check_cache_and_generation(reference, dense)
+    check_request_isolation(reference, dense)
+    model = engine.model
+
+    def free_pages():
+        return model.kv_pool_stats()["free_pages"]
+
+    def step(request, prefix, new):
+        prefix.extend(new)
+        expected = reference(torch.tensor([prefix]), use_cache=False).logits[0, -1].argmax().item()
+        assert request.infer(new) == expected
+        assert request.kv_cache_stats()["cached_tokens"] == len(prefix)
+
+    a, b = engine.create_request(), engine.create_request()
+    left, right = [], []
+    assert free_pages() == 4
+    step(a, left, [9, 4, 6, 12])
+    step(b, right, [13, 21, 8, 1])
+    step(a, left, [7])
+    step(b, right, [11, 2])
+    recycled = a.page_ids
+    assert len(recycled) == 2 and set(recycled).isdisjoint(b.page_ids)
+    a.reset_cache()
+    a.reset_cache()
+    assert free_pages() == 2
+    c = engine.create_request()
+    step(c, [], [3, 17, 4, 8, 12, 3, 5, 1])
+    assert set(c.page_ids) == set(recycled)
+    assert free_pages() == 0
+    before = b.page_ids
+    with TestCase().assertRaisesRegex(RuntimeError, "pool exhausted"):
+        b.infer([15, 16, 17])
+    assert b.page_ids == before and b.kv_cache_stats()["cached_tokens"] == 6
+    step(b, right, [5, 16])
+    del c
+    assert free_pages() == 2
+
+    # Fail in the final layer after writing into the new pages, then retry.
+    layer = engine.meta.nlayer - 1
+    model.set_layer_weight("mlp_norm_w", layer, Tensor((1,), dtype=DataType.BF16, device=device))
+    with TestCase().assertRaisesRegex(ValueError, "equal N"):
+        b.infer([12, 6, 7, 11, 19])
+    assert b.page_ids == before and b.kv_cache_stats()["cached_tokens"] == len(right)
+    assert free_pages() == 2
+    weight = reference.model.layers[layer].post_attention_layernorm.weight.contiguous()
+    restored = Tensor(weight.shape, dtype=DataType.BF16, device=device)
+    restored.load(weight.data_ptr())
+    model.set_layer_weight("mlp_norm_w", layer, restored)
+    step(b, right, [12, 6, 7, 11, 19])
+    del b
+    assert free_pages() == 4
+
+    stream = engine.generate_stream([3, 7, 4, 9, 2])
+    next(stream)
+    assert free_pages() == 2
+    stream.close()
+    assert free_pages() == 4
+    default_prefix = []
+    step(model, default_prefix, [9, 4])
+    engine.generate([3, 7], max_new_tokens=2)
+    assert free_pages() == 3
+    step(model, default_prefix, [11])
+    model.reset_cache()
+    assert free_pages() == 4
+
+
 def benchmark_generation(engine, device):
     api = RuntimeAPI(device)
     warmup, repeats, decode_steps = 2, 10, 8
@@ -167,6 +240,7 @@ def test_qwen2_cache():
         reference, engine = build_models(directory, DeviceType.CPU)
         check_cache_and_generation(reference, engine)
         check_request_isolation(reference, engine)
+        check_paged_requests(reference, DeviceType.CPU)
         check_optional_qkv_biases(reference, DeviceType.CPU)
 
 
@@ -180,6 +254,7 @@ if __name__ == "__main__":
         reference, engine = build_models(directory, device)
         output = check_cache_and_generation(reference, engine)
         check_request_isolation(reference, engine)
+        check_paged_requests(reference, device)
         check_optional_qkv_biases(reference, device)
         print(f"Qwen2 cache and greedy generation passed on {args.device}, output={output}")
         if args.benchmark:

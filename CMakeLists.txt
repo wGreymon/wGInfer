@@ -84,6 +84,7 @@ file(GLOB WGINFER_MODEL_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/models/*/*.cpp")
 
 set(WGINFER_SOURCES
+    src/kv_cache/page_pool.cpp
     ${WGINFER_UTIL_SOURCES}
     ${WGINFER_DEVICE_SOURCES}
     ${WGINFER_DEVICE_CPU_SOURCES}
@@ -325,6 +326,11 @@ if(BUILD_TESTING)
     target_include_directories(test_tensor_buffer PRIVATE src)
     target_link_libraries(test_tensor_buffer PRIVATE wginfer)
     add_test(NAME tensor_buffer COMMAND test_tensor_buffer)
+
+    add_executable(test_paged_attention test/test_paged_attention.cpp)
+    target_include_directories(test_paged_attention PRIVATE src)
+    target_link_libraries(test_paged_attention PRIVATE wginfer)
+    add_test(NAME paged_attention COMMAND test_paged_attention)
 
     add_executable(test_qwen2_forward_ids test/test_qwen2_forward_ids.cpp)
     target_include_directories(test_qwen2_forward_ids PRIVATE src)

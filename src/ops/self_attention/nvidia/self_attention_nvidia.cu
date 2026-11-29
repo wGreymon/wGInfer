@@ -4,6 +4,7 @@
 #include "../../../utils/gpu_utils.hpp"
 
 #include <cstddef>
+#include <type_traits>
 
 namespace {
 
@@ -34,7 +35,7 @@ constexpr size_t shared_bytes(int q_rows, int kv_rows, size_t d, size_t dv) {
                             q_rows * (kv_rows / softmax_group + 1));
 }
 
-template <typename T, int BLOCK_Q, int BLOCK_KV>
+template <typename T, int BLOCK_Q, int BLOCK_KV, bool PAGED>
 __global__ void flash_attention_kernel(T *__restrict__ out,
                                        const T *__restrict__ q,
                                        const T *__restrict__ k,
@@ -45,7 +46,7 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
                                        size_t d,
                                        size_t dv,
                                        size_t total_len,
-                                       float scale) {
+                                       float scale, const int32_t *page_ids, size_t page_size) {
     const size_t qh = static_cast<size_t>(blockIdx.y);
     const size_t q_block_idx = static_cast<size_t>(blockIdx.x);
     if (qh >= nhead) {
@@ -110,6 +111,16 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     }
     __syncthreads();
 
+    auto physical_row = [&](size_t logical) -> size_t {
+        if constexpr (PAGED) {
+            // Power-of-two pages avoid a 64-bit division for each K/V address.
+            const size_t page = (page_size & (page_size - 1)) == 0
+                ? logical >> (__ffsll(page_size) - 1) : logical / page_size;
+            return static_cast<size_t>(page_ids[page]) * page_size + (logical - page * page_size);
+        }
+        return logical;
+    };
+
     for (size_t kv_start = 0; kv_start < kv_limit; kv_start += BLOCK_KV) {
         const size_t keys_left = kv_limit - kv_start;
         const size_t kv_block_len = min(static_cast<size_t>(BLOCK_KV), keys_left);
@@ -120,13 +131,13 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         for (size_t idx = static_cast<size_t>(tid); idx < kv_block_len * d; idx += static_cast<size_t>(num_threads)) {
             const size_t kv_idx = idx / d;
             const size_t d_idx = idx % d;
-            const T *k_row = k + ((kv_start + kv_idx) * nkvhead + kv_head) * d;
+            const T *k_row = k + (physical_row(kv_start + kv_idx) * nkvhead + kv_head) * d;
             k_shared[d_idx * BLOCK_KV + kv_idx] = to_float(k_row[d_idx]);
         }
         for (size_t idx = static_cast<size_t>(tid); idx < kv_block_len * dv; idx += static_cast<size_t>(num_threads)) {
             const size_t kv_idx = idx / dv;
             const size_t d_idx = idx % dv;
-            const T *v_row = v + ((kv_start + kv_idx) * nkvhead + kv_head) * dv;
+            const T *v_row = v + (physical_row(kv_start + kv_idx) * nkvhead + kv_head) * dv;
             v_shared[kv_idx * dv + d_idx] = to_float(v_row[d_idx]);
         }
         __syncthreads();
@@ -202,7 +213,7 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
 
 namespace wginfer::ops::nvidia {
 
-template <typename T>
+template <typename T, bool PAGED>
 static void launch_flash_attention(std::byte *attn_val,
                                    const std::byte *q,
                                    const std::byte *k,
@@ -213,7 +224,7 @@ static void launch_flash_attention(std::byte *attn_val,
                                    size_t d,
                                    size_t dv,
                                    size_t total_len,
-                                   float scale) {
+                                   float scale, const int32_t *page_ids, size_t page_size) {
     // Wide heads may only fit the smaller tile in the default dynamic shared-memory budget.
     constexpr size_t shared_limit = 48 * 1024;
     const size_t large_bytes = shared_bytes(16, 16, d, dv);
@@ -222,7 +233,7 @@ static void launch_flash_attention(std::byte *attn_val,
     const int block_size = (d >= 128 || dv >= 128) ? 512 : 256;
     const dim3 grid_dim(CEIL(seqlen, static_cast<size_t>(block_q)), nhead, 1);
     const size_t smem_bytes = large_tile ? large_bytes : shared_bytes(4, 8, d, dv);
-    auto kernel = large_tile ? flash_attention_kernel<T, 16, 16> : flash_attention_kernel<T, 4, 8>;
+    auto kernel = large_tile ? flash_attention_kernel<T, 16, 16, PAGED> : flash_attention_kernel<T, 4, 8, PAGED>;
 
     kernel<<<grid_dim, block_size, smem_bytes>>>(
         reinterpret_cast<T *>(attn_val),
@@ -235,7 +246,7 @@ static void launch_flash_attention(std::byte *attn_val,
         d,
         dv,
         total_len,
-        scale);
+        scale, page_ids, page_size);
 }
 
 void self_attention(std::byte *attn_val,
@@ -249,23 +260,26 @@ void self_attention(std::byte *attn_val,
                     size_t d,
                     size_t dv,
                     size_t total_len,
-                    float scale) {
+                    float scale, const int32_t *page_ids, size_t page_size) {
     if (seqlen == 0 || nhead == 0 || nkvhead == 0 || d == 0 || dv == 0 || total_len == 0) {
         return;
     }
 
+    auto launch = [&](auto *typed) {
+        using T = std::remove_pointer_t<decltype(typed)>;
+        if (page_ids) {
+            launch_flash_attention<T, true>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len,
+                                            scale, page_ids, page_size);
+        } else {
+            launch_flash_attention<T, false>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len,
+                                             scale, nullptr, 0);
+        }
+    };
     switch (type) {
-    case WGINFER_DTYPE_F32:
-        launch_flash_attention<float>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale);
-        break;
-    case WGINFER_DTYPE_F16:
-        launch_flash_attention<half>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale);
-        break;
-    case WGINFER_DTYPE_BF16:
-        launch_flash_attention<__nv_bfloat16>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale);
-        break;
-    default:
-        EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    case WGINFER_DTYPE_F32: launch(static_cast<float *>(nullptr)); break;
+    case WGINFER_DTYPE_F16: launch(static_cast<half *>(nullptr)); break;
+    case WGINFER_DTYPE_BF16: launch(static_cast<__nv_bfloat16 *>(nullptr)); break;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
     }
 
     CUDA_CHECK(cudaGetLastError());

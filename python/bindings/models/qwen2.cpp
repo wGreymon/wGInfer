@@ -99,10 +99,14 @@ py::dict cache_stats(const qwen2::KVCacheStats &stats) {
     return result;
 }
 
+constexpr char cache_stats_doc[] =
+    "Return cached tokens for this sequence and reserved K/V bytes for its pool or continuous cache.";
+
 class PyQwen2Model {
 public:
-    PyQwen2Model(const qwen2::ModelMeta &meta, wginferDeviceType_t device, int device_id)
-        : model_(std::make_unique<qwen2::Model>(meta, device, device_id)) {
+    PyQwen2Model(const qwen2::ModelMeta &meta, wginferDeviceType_t device, int device_id,
+                 std::optional<size_t> page_size, size_t pool_pages)
+        : model_(std::make_unique<qwen2::Model>(meta, device, device_id, page_size, pool_pages)) {
     }
 
     const qwen2::ModelMeta &meta() const {
@@ -115,6 +119,16 @@ public:
 
     py::dict kv_cache_stats() const {
         return cache_stats(model_->kv_cache_stats());
+    }
+
+    py::dict kv_pool_stats() const {
+        const auto *pool = model_->kv_pool();
+        py::dict stats;
+        stats["page_size"] = pool ? pool->pageSize() : 0;
+        stats["total_pages"] = pool ? pool->numPages() : 0;
+        stats["free_pages"] = pool ? pool->freePages() : 0;
+        stats["reserved_bytes"] = pool ? pool->reservedBytes() : 0;
+        return stats;
     }
 
     std::unique_ptr<qwen2::Request> create_request() { return model_->create_request(); }
@@ -171,19 +185,21 @@ void bind_qwen2(py::module_ &m) {
                          float top_p, float temperature) {
             return request.infer(tokens.data(), tokens.size(), top_k, top_p, temperature);
         }, py::arg("token_ids"), py::arg("top_k") = 1, py::arg("top_p") = 1.f, py::arg("temperature") = 1.f)
+        .def_property_readonly("page_ids", &qwen2::Request::page_ids, "Physical page IDs in sequence order.")
         .def("reset_cache", &qwen2::Request::reset_cache)
-        .def("kv_cache_stats", [](const qwen2::Request &request) { return cache_stats(request.kv_cache_stats()); });
+        .def("kv_cache_stats", [](const qwen2::Request &request) { return cache_stats(request.kv_cache_stats()); }, cache_stats_doc);
 
     py::class_<PyQwen2Model>(m, "Qwen2Model")
         .def(
-            py::init<const qwen2::ModelMeta &, wginferDeviceType_t, int>(),
+            py::init<const qwen2::ModelMeta &, wginferDeviceType_t, int, std::optional<size_t>, size_t>(),
             py::arg("meta"),
             py::arg("device"),
-            py::arg("device_id") = 0)
+            py::arg("device_id") = 0, py::arg("kv_page_size") = py::none(), py::arg("kv_pool_pages") = 0)
         .def("meta", &PyQwen2Model::meta, py::return_value_policy::reference_internal)
         .def("create_request", &PyQwen2Model::create_request, py::keep_alive<0, 1>())
         .def("reset_cache", &PyQwen2Model::reset_cache)
-        .def("kv_cache_stats", &PyQwen2Model::kv_cache_stats)
+        .def("kv_pool_stats", &PyQwen2Model::kv_pool_stats, "Return tokens per page, total and free pages, and K/V bytes reserved by the model pool.")
+        .def("kv_cache_stats", &PyQwen2Model::kv_cache_stats, cache_stats_doc)
         .def("set_weight", &PyQwen2Model::set_weight, py::arg("name"), py::arg("tensor"))
         .def("set_layer_weight", &PyQwen2Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor"))
         .def(

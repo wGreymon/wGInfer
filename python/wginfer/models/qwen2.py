@@ -40,7 +40,10 @@ def ensure_qwen2_compatible(view: ModelConfigView, model_path: str | Path) -> No
 
 
 class Qwen2:
-    def __init__(self, model_path, device: DeviceType = DeviceType.CPU):
+    def __init__(self, model_path, device: DeviceType = DeviceType.CPU, *, kv_page_size=None, kv_pool_pages=0):
+        """kv_page_size is in tokens (CPU/CUDA default 16, zero selects continuous K/V).
+        kv_pool_pages sets the shared page count. By default the pool fits one full model context.
+        """
         model_path = Path(model_path)
         self._device = device
         self._generating = False
@@ -66,7 +69,8 @@ class Qwen2:
         self.meta.theta = rope_theta_from_text_config(text_config, 1000000.0)
         self.meta.end_token = text_config.get("eos_token_id", 151643)
 
-        self.model = Qwen2Model(self.meta, device, 0)
+        self.model = Qwen2Model(self.meta, device, 0, kv_page_size, kv_pool_pages)
+        self._paged = self.model.kv_pool_stats()["total_pages"] > 0
         self._load_weights(model_path)
 
     def _load_weights(self, model_path):
@@ -225,12 +229,17 @@ class Qwen2:
         print(f"[wginfer] Done. loaded={loaded}, skipped={skipped}")
 
     def create_request(self):
+        """Create an independent sequence using this model's weights."""
         return self.model.create_request()
 
     @contextmanager
     def _generation_request(self):
-        if self._generating:
-            yield self.create_request()
+        if self._paged or self._generating:
+            request = self.create_request()
+            try:
+                yield request
+            finally:
+                request.reset_cache()
             return
         self._generating = True
         try:

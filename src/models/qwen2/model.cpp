@@ -16,6 +16,22 @@ namespace wginfer::models::qwen2 {
 
 namespace {
 
+std::shared_ptr<KVPagePool> make_pool(const ModelMeta &m, wginferDeviceType_t device, int device_id,
+                                      std::optional<size_t> page_size, size_t pages) {
+    const size_t size = page_size.value_or(device == WGINFER_DEVICE_METAX ? 0 : 16);
+    if (size == 0) {
+        CHECK_ARGUMENT(pages == 0, "kv_pool_pages requires a positive kv_page_size");
+        return nullptr;
+    }
+    if (pages == 0) pages = m.maxseq / size + (m.maxseq % size != 0);
+    return std::make_shared<KVPagePool>(KVCacheSpec{m.nlayer, m.nkvh, m.dh, m.dh, m.dtype, device, device_id},
+                                        size, pages);
+}
+
+tensor_t token_rows(const tensor_t &tensor, const KVWriteRun &run) {
+    return run.count == tensor->shape()[0] ? tensor : tensor->slice(0, run.input_row, run.input_row + run.count);
+}
+
 tensor_t optional_bias(const tensor_t &bias) {
     // Qwen2 accepts both a missing weight and a zero-element tensor for an omitted bias.
     return bias && bias->numel() == 0 ? nullptr : bias;
@@ -143,8 +159,10 @@ int64_t sample_from_logits(
 
 } // namespace
 
-Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id)
-    : _meta(meta), _device_type(device_type), _device_id(device_id), _default_request(*this) {
+Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id,
+             std::optional<size_t> page_size, size_t pool_pages)
+    : _meta(meta), _device_type(device_type), _device_id(device_id),
+      _pool(make_pool(meta, device_type, device_id, page_size, pool_pages)), _default_request(*this) {
     // 初始化权重数组
     _weights.attn_norm_w.resize(_meta.nlayer);
     _weights.attn_q_w.resize(_meta.nlayer);
@@ -165,6 +183,10 @@ Model::~Model() {
 }
 
 Request::Request(Model &model) : _model(model) {
+    if (model._pool) {
+        _pages = std::make_unique<KVPageTable>(model._pool);
+        return;
+    }
     const auto &m = model.meta();
     for (size_t i = 0; i < m.nlayer; ++i) {
         _keys.push_back(Tensor::create({m.maxseq, m.nkvh, m.dh}, m.dtype, model._device_type, model._device_id));
@@ -183,11 +205,13 @@ void Request::check_append(size_t count) const {
 
 void Request::reset_cache() {
     std::lock_guard<std::mutex> lock(_model._execution);
+    if (_pages) _pages->reset();
     _length = 0;
 }
 
 KVCacheStats Request::kv_cache_stats() const {
     std::lock_guard<std::mutex> lock(_model._execution);
+    if (_pages) return {_length, _pages->pool().reservedBytes()};
     size_t bytes = 0;
     for (size_t i = 0; i < _keys.size(); ++i) {
         bytes += (_keys[i]->numel() + _values[i]->numel()) * _keys[i]->elementSize();
@@ -195,10 +219,17 @@ KVCacheStats Request::kv_cache_stats() const {
     return {_length, bytes};
 }
 
+std::vector<int32_t> Request::page_ids() const {
+    std::lock_guard<std::mutex> lock(_model._execution);
+    return _pages ? _pages->ids() : std::vector<int32_t>{};
+}
+
 int64_t Request::infer(const int64_t *ids, size_t count, int top_k, float top_p, float temperature) {
     std::lock_guard<std::mutex> lock(_model._execution);
     check_append(count);
+    KVPageTable::Reservation appended(_pages.get(), _length + count);
     const int64_t token = _model.infer(*this, ids, count, top_k, top_p, temperature);
+    appended.commit();
     _length += count;
     return token;
 }
@@ -224,7 +255,8 @@ void Model::ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wg
 
 // transformer block
 void Model::forward_transformer_block(Request &request, size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
-                                      size_t seqlen, size_t total_len, tensor_t pos_ids_q) {
+                                      size_t seqlen, size_t total_len, tensor_t pos_ids_q,
+                                      const std::vector<KVWriteRun> &writes) {
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
 
@@ -237,29 +269,42 @@ void Model::forward_transformer_block(Request &request, size_t layer_idx, const 
     const auto kb = optional_bias(_weights.attn_k_b[layer_idx]);
     const auto vb = optional_bias(_weights.attn_v_b[layer_idx]);
     auto q_rope = activation(_q_rope, {seqlen, _meta.nh, _meta.dh});
-    auto keys = request._keys[layer_idx]->slice(0, 0, total_len);
-    auto values = request._values[layer_idx]->slice(0, 0, total_len);
-    auto k_rope = keys->slice(0, request._length, total_len);
-    auto value = values->slice(0, request._length, total_len);
+    const auto &keys = _pool ? _pool->keys(layer_idx) : request._keys[layer_idx];
+    const auto &values = _pool ? _pool->values(layer_idx) : request._values[layer_idx];
     auto weights = _device_type == WGINFER_DEVICE_NVIDIA ? Tensor::joinRows({qw, kw, vw}) : nullptr;
     auto bias = weights ? Tensor::joinRows({qb, kb, vb}) : nullptr;
+    tensor_t packed, projected_k;
     if (weights && (bias || (!qb && !kb && !vb))) {
-        auto packed = activation(_qkv, {seqlen, _meta.nh + 2 * _meta.nkvh, _meta.dh});
+        packed = activation(_qkv, {seqlen, _meta.nh + 2 * _meta.nkvh, _meta.dh});
         ops::linear(packed->view({seqlen, q_width + 2 * kv_width}), x_norm, weights, bias);
-        ops::split_qkv_rope(q_rope, k_rope, value, packed, pos_ids_q, _meta.theta);
     } else {
         auto q = activation(_q_flat, {seqlen, q_width});
         auto k = activation(_k_flat, {seqlen, kv_width});
         ops::linear(q, x_norm, qw, qb);
         ops::linear(k, x_norm, kw, kb);
-        ops::linear(value->view({seqlen, kv_width}), x_norm, vw, vb);
         ops::rope(q_rope, q->view(q_rope->shape()), pos_ids_q, _meta.theta);
-        ops::rope(k_rope, k->view(k_rope->shape()), pos_ids_q, _meta.theta);
+        projected_k = k->view({seqlen, _meta.nkvh, _meta.dh});
     }
-    // 2.5 Self-attention
+    for (const auto &run : writes) {
+        const size_t end = run.physical_row + run.count;
+        auto key = keys->slice(0, run.physical_row, end);
+        auto value = values->slice(0, run.physical_row, end);
+        auto positions = token_rows(pos_ids_q, run);
+        if (packed) {
+            ops::split_qkv_rope(token_rows(q_rope, run), key, value, token_rows(packed, run), positions, _meta.theta);
+        } else {
+            ops::linear(value->view({run.count, kv_width}), token_rows(x_norm, run), vw, vb);
+            ops::rope(key, token_rows(projected_k, run), positions, _meta.theta);
+        }
+    }
+
     auto attn_out = activation(_attn_out, {seqlen, _meta.nh, _meta.dh});
-    float scale = 1.0f / std::sqrt(static_cast<float>(_meta.dh));
-    ops::self_attention(attn_out, q_rope, keys, values, scale);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(_meta.dh));
+    if (request._pages) {
+        ops::paged_self_attention(attn_out, q_rope, *request._pages, layer_idx, total_len, scale);
+    } else {
+        ops::self_attention(attn_out, q_rope, keys->slice(0, 0, total_len), values->slice(0, 0, total_len), scale);
+    }
 
     // 2.6 Attention output projection
     // attn_out: [seqlen, nh, dh] -> [seqlen, nh * dh]
@@ -305,6 +350,7 @@ tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
     std::lock_guard<std::mutex> lock(_execution);
     _default_request.check_append(seqlen);
     CHECK_ARGUMENT(total_len == _default_request._length + seqlen, "forward total_len must include the cached prefix");
+    KVPageTable::Reservation temporary(_default_request._pages.get(), total_len);
     auto position_ids = acquire_step_ids(seqlen);
     return forward_with_output_rows(_default_request, input_ids, position_ids, seqlen, total_len, seqlen);
 }
@@ -334,9 +380,11 @@ tensor_t Model::forward_with_output_rows(Request &request, const tensor_t &input
     }
     auto x_norm = Tensor::fromWorkspace(*_norm_workspace, x->shape(), x->dtype());
 
+    const auto writes = request._pages ? request._pages->writeRuns(start_pos, seqlen) :
+                                        std::vector<KVWriteRun>{{0, start_pos, seqlen}};
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
-        forward_transformer_block(request, i, x, x_norm, seqlen, total_len, position_ids);
+        forward_transformer_block(request, i, x, x_norm, seqlen, total_len, position_ids, writes);
     }
 
     // The output norm and vocabulary projection operate independently on each row.

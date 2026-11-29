@@ -28,6 +28,6 @@ def get_model_class(model_type: str):
         ) from exc
 
 
-def create_model(model_type: str, model_path: str | Path, device: DeviceType = DeviceType.CPU):
+def create_model(model_type: str, model_path: str | Path, device: DeviceType = DeviceType.CPU, **model_options):
     model_cls = get_model_class(model_type)
-    return model_cls(model_path, device)
+    return model_cls(model_path, device, **model_options)

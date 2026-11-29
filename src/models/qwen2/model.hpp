@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../ops/argmax/op.hpp"
+#include "../../kv_cache/page_pool.hpp"
 #include "../../ops/embedding/op.hpp"
 #include "../../ops/linear/op.hpp"
 #include "../../ops/rms_norm/op.hpp"
@@ -11,6 +12,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace wginfer::models::qwen2 {
@@ -62,7 +64,7 @@ struct ModelWeights {
 
 struct KVCacheStats {
     size_t cached_tokens;
-    size_t reserved_bytes; // K/V tensor storage across all layers
+    size_t reserved_bytes; // Physical K/V storage across all layers, shared for a paged pool
 };
 
 class Model;
@@ -72,6 +74,7 @@ class Request {
     friend class Model;
     Model &_model;
     std::vector<tensor_t> _keys, _values;
+    std::unique_ptr<KVPageTable> _pages;
     size_t _length = 0;
 
     explicit Request(Model &model);
@@ -83,6 +86,7 @@ public:
     int64_t infer(const int64_t *ids, size_t count, int top_k = 1, float top_p = 1, float temperature = 1);
     void reset_cache();
     KVCacheStats kv_cache_stats() const;
+    std::vector<int32_t> page_ids() const;
 };
 
 // 模型类
@@ -95,6 +99,7 @@ private:
     int _device_id;
 
     std::mutex _execution;
+    std::shared_ptr<KVPagePool> _pool;
     Request _default_request;
 
     // 临时张量（避免重复分配）
@@ -122,10 +127,13 @@ private:
                                       size_t seqlen, size_t total_len, size_t output_rows);
     void ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype);
     void forward_transformer_block(Request &request, size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
-                                   size_t seqlen, size_t total_len, tensor_t pos_ids_q);
+                                   size_t seqlen, size_t total_len, tensor_t pos_ids_q,
+                                   const std::vector<KVWriteRun> &writes);
 
 public:
-    Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id);
+    Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id,
+          std::optional<size_t> page_size = std::nullopt, size_t pool_pages = 0);
+    const KVPagePool *kv_pool() const { return _pool.get(); }
     ~Model();
 
     ModelWeights &weights() { return _weights; }

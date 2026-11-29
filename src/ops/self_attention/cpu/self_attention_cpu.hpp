@@ -2,6 +2,7 @@
 
 #include "wginfer.h"
 #include <cstddef>
+#include <cstdint>
 
 namespace wginfer::ops::cpu {
 void self_attention(std::byte *attn_val,
@@ -15,5 +16,5 @@ void self_attention(std::byte *attn_val,
                     size_t d,
                     size_t dv,
                     size_t total_len,
-                    float scale);
+                    float scale, const int32_t *page_ids = nullptr, size_t page_size = 0);
 } // namespace wginfer::ops::cpu

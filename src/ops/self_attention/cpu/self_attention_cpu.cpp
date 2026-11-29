@@ -20,12 +20,15 @@ static void self_attention_(std::byte *attn_val,
                             size_t d,
                             size_t dv,
                             size_t total_len,
-                            float scale) {
+                            float scale, const int32_t *page_ids, size_t page_size) {
     const T *qT = reinterpret_cast<const T *>(q);
     const T *kT = reinterpret_cast<const T *>(k);
     const T *vT = reinterpret_cast<const T *>(v);
     T *outT = reinterpret_cast<T *>(attn_val);
 
+    auto physical_row = [&](size_t logical) -> size_t {
+        return page_ids ? static_cast<size_t>(page_ids[logical / page_size]) * page_size + logical % page_size : logical;
+    };
     std::vector<float> scores(seqlen * total_len);
 
     // 遍历层级：head(头)--->seqlen(序列长度)
@@ -35,10 +38,11 @@ static void self_attention_(std::byte *attn_val,
         // 1. Scores: (seqlen, total_len), A[i,j] = scale * q[i,h,:] @ k[j,kv_head,:]
         for (size_t i = 0; i < seqlen; ++i) {                 // 遍历每个query位置
             for (size_t j = 0; j < total_len; ++j) {            // 遍历每个key位置
+                const size_t key = (physical_row(j) * nkvhead + kv_head) * d;
                 float acc = 0.f;
                 for (size_t kd = 0; kd < d; ++kd) {
                     float qv = wginfer::utils::cast<float>(qT[(i * nhead + h) * d + kd]);
-                    float kv = wginfer::utils::cast<float>(kT[(j * nkvhead + kv_head) * d + kd]);
+                    float kv = wginfer::utils::cast<float>(kT[key + kd]);
                     acc += qv * kv;
                 }
                 scores[i * total_len + j] = scale * acc;
@@ -82,7 +86,7 @@ static void self_attention_(std::byte *attn_val,
             for (size_t m = 0; m < dv; ++m) {
                 float acc = 0.f;
                 for (size_t j = 0; j < total_len; ++j) {
-                    acc += scores[i * total_len + j] * wginfer::utils::cast<float>(vT[(j * nkvhead + kv_head) * dv + m]);
+                    acc += scores[i * total_len + j] * wginfer::utils::cast<float>(vT[(physical_row(j) * nkvhead + kv_head) * dv + m]);
                 }
                 outT[(i * nhead + h) * dv + m] = wginfer::utils::cast<T>(acc);
             }
@@ -102,14 +106,14 @@ void self_attention(std::byte *attn_val,
                     size_t d,
                     size_t dv,
                     size_t total_len,
-                    float scale) {
+                    float scale, const int32_t *page_ids, size_t page_size) {
     switch (dtype) {
     case WGINFER_DTYPE_F32:
-        return self_attention_<float>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale);
+        return self_attention_<float>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale, page_ids, page_size);
     case WGINFER_DTYPE_F16:
-        return self_attention_<wginfer::fp16_t>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale);
+        return self_attention_<wginfer::fp16_t>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale, page_ids, page_size);
     case WGINFER_DTYPE_BF16:
-        return self_attention_<wginfer::bf16_t>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale);
+        return self_attention_<wginfer::bf16_t>(attn_val, q, k, v, seqlen, nhead, nkvhead, d, dv, total_len, scale, page_ids, page_size);
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
     }
