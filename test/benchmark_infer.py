@@ -3,13 +3,16 @@ import json
 import logging
 import os
 import random
-import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
+from dataclasses import dataclass
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 
+import numpy as np
 import torch
 import wginfer
 from huggingface_hub import snapshot_download
@@ -81,127 +84,220 @@ def random_inputs(tokenizer, vocab_size, isl, warmup, repeat, seed):
     return warmups + measured
 
 
-def run_torch_case(tokenizer, model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name,
-                   ignore_eos=False):
+@dataclass
+class RequestTiming:
+    start: float
+    end: float
+    token_times: list[float]
+    output_ids: list[int]
+
+
+class TokenTimingStreamer:
+    """Transformers sends the prompt first, then generated token IDs on the host."""
+
+    def __init__(self):
+        self.expect_prompt = True
+        self.token_times = []
+
+    def put(self, token_ids):
+        if self.expect_prompt:
+            self.expect_prompt = False
+            return
+        self.token_times.extend([time.perf_counter()] * token_ids.numel())
+
+    def end(self):
+        pass
+
+
+def run_torch_case(tokenizer, model, input_ids, osl, args):
     inputs = torch.tensor(input_ids, dtype=torch.int64, device=model.device).unsqueeze(0)
     attention_mask = torch.ones_like(inputs)
-    stop_options = {"eos_token_id": None} if ignore_eos else {}
+    stop_options = {"eos_token_id": None} if args.ignore_eos else {}
+    streamer = TokenTimingStreamer()
 
-    sync_torch(device_name)
+    sync_torch(args.device)
     start = time.perf_counter()
     with torch.no_grad():
         outputs = model.generate(
             inputs,
             attention_mask=attention_mask,
-            max_new_tokens=max_new_tokens,
-            top_k=top_k,
-            top_p=top_p,
-            temperature=temperature,
+            max_new_tokens=osl,
+            top_k=args.top_k,
+            top_p=args.top_p,
+            temperature=args.temperature,
             pad_token_id=tokenizer.eos_token_id,
+            streamer=streamer,
+            return_dict_in_generate=False,
             **stop_options,
         )
-    sync_torch(device_name)
-    out_tokens = outputs[0].tolist()
-    return time.perf_counter() - start, len(out_tokens) - len(input_ids)
+    sync_torch(args.device)
+    end = time.perf_counter()
+    if len(streamer.token_times) != outputs.shape[-1] - len(input_ids):
+        raise RuntimeError("Transformers stream and generated sequence disagree on output token count")
+    return RequestTiming(start, end, streamer.token_times, outputs[0, len(input_ids):].tolist())
 
 
-def run_wginfer_case(model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name, ignore_eos=False):
-    sync_wginfer(device_name)
+def run_wginfer_case(model, input_ids, osl, args):
+    sync_wginfer(args.device)
     start = time.perf_counter()
-    out_tokens = model.generate(
-        input_ids,
-        max_new_tokens=max_new_tokens,
-        top_k=top_k,
-        top_p=top_p,
-        temperature=temperature,
-        ignore_eos=ignore_eos,
+    stream = model.generate_stream(
+        input_ids, max_new_tokens=osl, top_k=args.top_k, top_p=args.top_p,
+        temperature=args.temperature, ignore_eos=args.ignore_eos,
     )
-    sync_wginfer(device_name)
-    return time.perf_counter() - start, len(out_tokens) - len(input_ids)
+    token_times, output_ids = [], []
+    for token_id in stream:
+        token_times.append(time.perf_counter())
+        output_ids.append(token_id)
+    sync_wginfer(args.device)
+    return RequestTiming(start, time.perf_counter(), token_times, output_ids)
 
 
-def benchmark_backend(args, tokenizer, model, prompts):
-    run_case = partial(run_torch_case, tokenizer, model) if args.backend_only == "torch" else partial(run_wginfer_case, model)
-    rows = {}
-    for osl in args.osl:
-        latencies = []
-        generated = []
-        for trial, input_ids in enumerate(prompts):
-            elapsed, new_tokens = run_case(
-                input_ids, osl, args.top_k, args.top_p, args.temperature, args.device, args.ignore_eos
-            )
-            if args.ignore_eos and new_tokens != osl:
-                raise RuntimeError(f"{args.backend_only} returned {new_tokens} tokens, expected {osl}")
-            if trial >= args.warmup:
-                latencies.append(elapsed)
-                generated.append(new_tokens)
-
-        mean_s = statistics.mean(latencies)
-        rows[(args.dataset, osl)] = {
-            "input_tokens": args.isl,
-            "mean_ms": mean_s * 1000.0,
-            "mean_new_tokens": statistics.mean(generated),
-            "tokens_per_sec": statistics.mean(generated) / mean_s if mean_s > 0 else 0.0,
-        }
-    return rows
-
-
-def print_report(cases, torch_rows, wginfer_rows):
-    print("\n=== Torch vs wGInfer Inference Benchmark ===")
-    print("| Case | Input tokens | Torch out (mean) | Torch mean(ms) | Torch tok/s | "
-          "wGInfer out (mean) | wGInfer mean(ms) | wGInfer tok/s | speedup |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-
-    torch_total_tokens = 0.0
-    wginfer_total_tokens = 0.0
-    torch_total_seconds = 0.0
-    wginfer_total_seconds = 0.0
-
-    for case in cases:
-        key = (case["prompt_name"], case["max_new_tokens"])
-        torch_row = torch_rows[key]
-        wginfer_row = wginfer_rows[key]
-        speedup = torch_row["mean_ms"] / wginfer_row["mean_ms"] if wginfer_row["mean_ms"] > 0 else 0.0
-
-        print(
-            f"| {case['prompt_name']}/{case['max_new_tokens']} | {torch_row['input_tokens']} | "
-            f"{torch_row['mean_new_tokens']:g} | {torch_row['mean_ms']:.2f} | {torch_row['tokens_per_sec']:.2f} | "
-            f"{wginfer_row['mean_new_tokens']:g} | {wginfer_row['mean_ms']:.2f} | "
-            f"{wginfer_row['tokens_per_sec']:.2f} | {speedup:.2f}x |"
-        )
-
-        torch_total_tokens += torch_row["mean_new_tokens"]
-        wginfer_total_tokens += wginfer_row["mean_new_tokens"]
-        torch_total_seconds += torch_row["mean_ms"] / 1000.0
-        wginfer_total_seconds += wginfer_row["mean_ms"] / 1000.0
-
-    torch_total_tok_s = torch_total_tokens / torch_total_seconds if torch_total_seconds > 0 else 0.0
-    wginfer_total_tok_s = wginfer_total_tokens / wginfer_total_seconds if wginfer_total_seconds > 0 else 0.0
-    overall_speedup = wginfer_total_tok_s / torch_total_tok_s if torch_total_tok_s > 0 else 0.0
-
-    print("\n=== Throughput Summary ===")
-    print(f"Torch total throughput   : {torch_total_tok_s:.2f} tok/s")
-    print(f"wGInfer total throughput : {wginfer_total_tok_s:.2f} tok/s")
-    print(f"Overall speedup          : {overall_speedup:.2f}x")
-
-
-def build_result_payload(rows):
-    return {"rows": rows}
-
-
-def normalize_rows_for_json(rows):
+def distribution(samples, scale=1.0):
+    if not samples:
+        return {"count": 0, "mean": None, "p50": None, "p90": None, "p95": None, "p99": None, "max": None}
+    values = np.asarray(samples)
+    p90, p95, p99 = (np.percentile(values, [90, 95, 99]) * scale).tolist()
     return {
-        f"{prompt_name}::{max_new_tokens}": value
-        for (prompt_name, max_new_tokens), value in rows.items()
+        "count": len(samples), "mean": float(values.mean()) * scale, "p50": float(np.median(values)) * scale,
+        "p90": p90, "p95": p95, "p99": p99, "max": float(values.max()) * scale,
     }
 
 
-def parse_rows_from_json(rows):
-    parsed = {}
-    for key, value in rows.items():
-        prompt_name, max_new_tokens = key.split("::", 1)
-        parsed[(prompt_name, int(max_new_tokens))] = value
-    return parsed
+def summarize(requests, isl, tokenizer):
+    e2el_s, ttft_s, tpot_s, itl_s, output_rates = [], [], [], [], []
+    tokens_per_second, requests_per_second = Counter(), Counter()
+    # Exclude warmup, model loading and result processing from the measured wall-clock window.
+    start = requests[0].start
+    duration = requests[-1].end - start
+    generated = retokenized = 0
+    for request in requests:
+        tokens = request.token_times
+        elapsed = request.end - request.start
+        e2el_s.append(elapsed)
+        output_rates.append(len(tokens) / elapsed)
+        generated += len(tokens)
+        text = tokenizer.decode(request.output_ids, skip_special_tokens=True)
+        retokenized += len(tokenizer.encode(text, add_special_tokens=False))
+        # SGLang counts the requests touching each one-second bucket, including both ends.
+        requests_per_second.update(range(int(request.start - start), int(request.end - start) + 1))
+        if not tokens:
+            continue
+        token_time = tokens[0]
+        tokens_per_second[int(token_time - start)] += 1
+        ttft = token_time - request.start
+        ttft_s.append(ttft)
+        if len(tokens) > 1:
+            tpot_s.append((elapsed - ttft) / (len(tokens) - 1))
+        # SGLang splits the gap over each arriving chunk and accumulates those intervals for the peak.
+        for (previous, _), (arrival, size) in pairwise(Counter(tokens).items()):
+            gap = (arrival - previous) / size
+            itl_s.extend([gap] * size)
+            for _ in range(size):
+                token_time += gap
+                tokens_per_second[int(token_time - start)] += 1
+
+    total_input = isl * len(requests)
+    metrics = {
+        "e2el_ms": distribution(e2el_s, 1000), "ttft_ms": distribution(ttft_s, 1000),
+        "tpot_ms": distribution(tpot_s, 1000), "itl_ms": distribution(itl_s, 1000),
+        "output_tok_s_per_request": distribution(output_rates),
+    }
+    return {
+        "requests": len(requests), "duration_s": duration, "input_tokens": isl,
+        "total_input_tokens": total_input, "total_output_tokens": generated,
+        "retokenized_output_tokens": retokenized,
+        "peak_output_tokens_per_sec": float(max(tokens_per_second.values(), default=0)),
+        "peak_concurrent_requests": max(requests_per_second.values()),
+        "concurrency": float(np.sum(e2el_s)) / duration,
+        "mean_new_tokens": generated / len(requests), "mean_ms": metrics["e2el_ms"]["mean"],
+        "requests_per_sec": len(requests) / duration, "input_tokens_per_sec": total_input / duration,
+        "tokens_per_sec": generated / duration, "total_tokens_per_sec": (total_input + generated) / duration,
+        "metrics": metrics,
+    }
+
+
+def benchmark_backend(args, tokenizer, model, prompts):
+    if args.backend_only == "torch":
+        run_case = partial(run_torch_case, tokenizer, model)
+    else:
+        run_case = partial(run_wginfer_case, model)
+    rows = {}
+    for osl in args.osl:
+        measured = []
+        for trial, input_ids in enumerate(prompts):
+            timing = run_case(input_ids, osl, args)
+            new_tokens = len(timing.token_times)
+            if args.ignore_eos and new_tokens != osl:
+                raise RuntimeError(f"{args.backend_only} returned {new_tokens} tokens, expected {osl}")
+            if trial >= args.warmup:
+                measured.append(timing)
+        rows[f"{args.dataset}::{osl}"] = summarize(measured, args.isl, tokenizer)
+    return rows
+
+
+def print_serving_result(backend, row):
+    def field(label, value):
+        if isinstance(value, float):
+            value = f"{value:.2f}"
+        print(f"{label + ':':<40} {value}")
+
+    print("\n" + " Serving Benchmark Result ".center(50, "="))
+    field("Backend", backend)
+    field("Traffic request rate", "inf")
+    field("Max request concurrency", 1)
+    field("Successful requests", row["requests"])
+    field("Benchmark duration (s)", row["duration_s"])
+    field("Total input tokens", row["total_input_tokens"])
+    field("Total input text tokens", row["total_input_tokens"])
+    field("Total generated tokens", row["total_output_tokens"])
+    field("Total generated tokens (retokenized)", row["retokenized_output_tokens"])
+    field("Request throughput (req/s)", row["requests_per_sec"])
+    field("Input token throughput (tok/s)", row["input_tokens_per_sec"])
+    field("Output token throughput (tok/s)", row["tokens_per_sec"])
+    field("Peak output token throughput (tok/s)", row["peak_output_tokens_per_sec"])
+    field("Peak concurrent requests", row["peak_concurrent_requests"])
+    field("Total token throughput (tok/s)", row["total_tokens_per_sec"])
+    field("Concurrency", row["concurrency"])
+
+    for section, label, key in (
+        ("End-to-End Latency", "E2E Latency", "e2el_ms"),
+        ("Time to First Token", "TTFT", "ttft_ms"),
+        ("Time per Output Token (excl. 1st token)", "TPOT", "tpot_ms"),
+        ("Inter-Token Latency", "ITL", "itl_ms"),
+    ):
+        print(section.center(50, "-"))
+        stats = row["metrics"][key]
+        for name, stat in (("Mean", "mean"), ("Median", "p50"), ("P90", "p90"), ("P95", "p95"), ("P99", "p99")):
+            field(f"{name} {label} (ms)", stats[stat] or 0.0)
+    field("Max ITL (ms)", row["metrics"]["itl_ms"]["max"] or 0.0)
+    print("=" * 50)
+
+
+def print_report(args, results):
+    for osl in args.osl:
+        key = f"{args.dataset}::{osl}"
+        print(f"\nDataset={args.dataset} ISL={args.isl} OSL={osl} seed={args.seed}")
+        for backend, rows in results.items():
+            print_serving_result(backend, rows[key])
+        if len(results) == 2:
+            speedup = results["torch"][key]["mean_ms"] / results["wginfer"][key]["mean_ms"]
+            print(f"Mean E2E latency speedup (Torch / wGInfer): {speedup:.2f}x")
+            for backend, rows in results.items():
+                rates = rows[key]["metrics"]["output_tok_s_per_request"]
+                values = " / ".join(f"{rates[k]:.2f}" for k in ("mean", "p50", "p90", "p99"))
+                print(f"{backend} output tok/s per request (Mean / P50 / P90 / P99): {values}")
+
+    if len(results) < 2:
+        return
+    print("\n=== Throughput Summary ===")
+    rates = {}
+    for backend, rows in results.items():
+        tokens = sum(row["total_output_tokens"] for row in rows.values())
+        duration = sum(row["duration_s"] for row in rows.values())
+        rates[backend] = tokens / duration
+        print(f"{backend} overall output throughput: {rates[backend]:.2f} tok/s")
+    if rates["torch"] > 0:
+        print(f"Overall speedup: {rates['wginfer'] / rates['torch']:.2f}x")
 
 
 def run_backend_only(args, model_path):
@@ -212,8 +308,10 @@ def run_backend_only(args, model_path):
         model = load_hf_model(model_path, args.device)
     else:
         model = wginfer.models.create_model(infer_model_type(config), model_path, wginfer_device(args.device))
-    rows = benchmark_backend(args, tokenizer, model, prompts)
-    print(RESULT_JSON_PREFIX + json.dumps(build_result_payload(normalize_rows_for_json(rows)), ensure_ascii=False))
+        if isinstance(model, wginfer.models.Qwen3_5):
+            # This model uploads its weights lazily. Finish loading before timing the first request.
+            model._ensure_runtime_ready()
+    return benchmark_backend(args, tokenizer, model, prompts)
 
 
 def run_backend_subprocess(args, backend, model_path):
@@ -249,7 +347,7 @@ def run_backend_subprocess(args, backend, model_path):
         cmd.append("--ignore-eos")
 
     print(f"Running {backend} benchmark...", flush=True)
-    completed = subprocess.run(cmd, text=True, capture_output=True)
+    completed = subprocess.run(cmd, text=True, capture_output=True, env={**os.environ, "WGINFER_BENCHMARK_JSON": "1"})
     if completed.returncode != 0:
         raise RuntimeError(
             f"{backend} subprocess failed with exit code {completed.returncode}\n"
@@ -260,7 +358,7 @@ def run_backend_subprocess(args, backend, model_path):
     for line in reversed(lines):
         if line.startswith(RESULT_JSON_PREFIX):
             payload = json.loads(line[len(RESULT_JSON_PREFIX):])
-            return parse_rows_from_json(payload["rows"])
+            return payload["rows"]
 
     raise RuntimeError(
         f"Failed to parse {backend} subprocess result.\nstdout:\n{completed.stdout}\n\nstderr:\n{completed.stderr}"
@@ -268,7 +366,7 @@ def run_backend_subprocess(args, backend, model_path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark Torch vs wGInfer inference throughput.")
+    parser = argparse.ArgumentParser(description="Benchmark single-request Torch and wGInfer generation throughput and latency.")
     parser.add_argument("--model", required=True, type=str)
     parser.add_argument("--device", default="nvidia", choices=["cpu", "nvidia", "metax"], type=str)
     parser.add_argument("--dataset", choices=["random"], default="random", help="Generate random token IDs locally")
@@ -291,15 +389,16 @@ def main():
 
     model_path = resolve_model_path(args.model)
     if args.backend_only is not None:
-        run_backend_only(args, model_path)
+        rows = run_backend_only(args, model_path)
+        if os.environ.get("WGINFER_BENCHMARK_JSON") == "1":
+            print(RESULT_JSON_PREFIX + json.dumps({"rows": rows}, allow_nan=False))
+        else:
+            print_report(args, {args.backend_only: rows})
         return
-
-    cases = [{"prompt_name": args.dataset, "max_new_tokens": osl} for osl in args.osl]
 
     torch_rows = run_backend_subprocess(args, "torch", model_path)
     wginfer_rows = run_backend_subprocess(args, "wginfer", model_path)
-
-    print_report(cases, torch_rows, wginfer_rows)
+    print_report(args, {"torch": torch_rows, "wginfer": wginfer_rows})
 
 
 if __name__ == "__main__":
