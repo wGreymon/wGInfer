@@ -332,31 +332,38 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
     ops::add(x, x, _mlp_out);
 }
 
-// 送入一批 token_ids, 输出每个位置对整个词表的logits
-tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
-    return forward_with_output_rows(input_ids, seqlen, total_len, seqlen);
+tensor_t Model::acquire_step_ids(size_t seqlen) {
+    auto &ctx = core::context();
+    ctx.setDevice(_device_type, _device_id);
+    if (!_step_ids_workspace) {
+        _step_ids_workspace = std::make_shared<core::StorageWorkspace>(ctx.runtime());
+    }
+    return Tensor::fromWorkspace(*_step_ids_workspace, {seqlen}, WGINFER_DTYPE_I64);
 }
 
-tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, size_t seqlen, size_t total_len, size_t output_rows) {
-    // 设置设备上下文
-    wginfer::core::context().setDevice(_device_type, _device_id);
+// 送入一批 token_ids, 输出每个位置对整个词表的logits
+tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
+    auto position_ids = acquire_step_ids(seqlen);
+    return forward_with_output_rows(input_ids, position_ids, seqlen, total_len, seqlen);
+}
 
+tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, const tensor_t &position_ids,
+                                         size_t seqlen, size_t total_len, size_t output_rows) {
     // 1. Embedding
     ensure_tensor(_x, {seqlen, _meta.hs}, _meta.dtype);
     ops::embedding(_x, input_ids, _weights.in_embed);
 
     // 2. 本轮所有层复用同一份 pos_ids（避免每层重复构造与拷贝）
     size_t start_pos = total_len - seqlen;
-    ensure_tensor(_pos_ids_q, {seqlen}, WGINFER_DTYPE_I64);
     if (seqlen == 1) {
         int64_t pos = static_cast<int64_t>(start_pos);
-        _pos_ids_q->load(&pos);
+        position_ids->load(&pos);
     } else {
         std::vector<int64_t> pos_ids_q_host(seqlen);
         for (size_t i = 0; i < seqlen; ++i) {
             pos_ids_q_host[i] = static_cast<int64_t>(start_pos + i);
         }
-        _pos_ids_q->load(pos_ids_q_host.data());
+        position_ids->load(pos_ids_q_host.data());
     }
 
     // RMSNorm and all its consumers use the default stream throughout this forward.
@@ -367,7 +374,7 @@ tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, size_t seqle
 
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
-        forward_transformer_block(i, _x, x_norm, seqlen, total_len, _pos_ids_q);
+        forward_transformer_block(i, _x, x_norm, seqlen, total_len, position_ids);
     }
 
     // The output norm and vocabulary projection operate independently on each row.
@@ -391,19 +398,16 @@ int64_t Model::infer(
     float top_p,
     float temperature) {
     CHECK_ARGUMENT(ntoken > 0, "infer requires at least one input token");
-    // 设置设备上下文
-    wginfer::core::context().setDevice(_device_type, _device_id);
-
-    // 创建输入张量：即创建一个token序列
-    ensure_tensor(_input_ids_buf, {ntoken}, WGINFER_DTYPE_I64);
-    _input_ids_buf->load(token_ids);
+    auto step_ids = acquire_step_ids(ntoken);
+    step_ids->load(token_ids);
 
     // 确定序列长度
     size_t seqlen = ntoken;
     size_t total_len = _cache_len + seqlen;
 
     // 前向传播
-    tensor_t logits = forward_with_output_rows(_input_ids_buf, seqlen, total_len, 1);
+    // Embedding consumes the token IDs on the default stream before the position upload.
+    tensor_t logits = forward_with_output_rows(step_ids, step_ids, seqlen, total_len, 1);
 
     // 本轮 forward 已把每层 K/V 写入 cache 的 [_cache_len, total_len) 区间
     _cache_len = total_len;

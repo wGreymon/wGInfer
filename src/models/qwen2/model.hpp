@@ -103,13 +103,14 @@ private:
     tensor_t _up;            // MLP up [seqlen, di]
     tensor_t _mlp_out;       // MLP 输出 [seqlen, hs]
     tensor_t _logits;        // 输出 logits [output_rows, voc]
-    tensor_t _pos_ids_q;     // 位置 id [seqlen]
-    tensor_t _input_ids_buf; // infer 输入缓存 tokenids[ntoken]
+    std::shared_ptr<core::StorageWorkspace> _step_ids_workspace;
     tensor_t _max_idx;       // argmax 索引缓存 [1]
     tensor_t _max_val;       // argmax 值缓存 [1]
 
     // 前向传播辅助函数
-    tensor_t forward_with_output_rows(const tensor_t &input_ids, size_t seqlen, size_t total_len, size_t output_rows);
+    tensor_t acquire_step_ids(size_t seqlen);
+    tensor_t forward_with_output_rows(const tensor_t &input_ids, const tensor_t &position_ids,
+                                      size_t seqlen, size_t total_len, size_t output_rows);
     void ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype);
     void forward_transformer_block(size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
                                    size_t seqlen, size_t total_len, tensor_t pos_ids_q);
