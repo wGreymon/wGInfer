@@ -250,7 +250,7 @@ void Model::update_kv_cache(size_t layer_idx, tensor_t k_new, tensor_t v_new, si
 }
 
 // transformer block
-void Model::forward_transformer_block(size_t layer_idx, tensor_t &x, const tensor_t &x_norm,
+void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
                                       size_t seqlen, size_t total_len, tensor_t pos_ids_q) {
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
@@ -309,9 +309,7 @@ void Model::forward_transformer_block(size_t layer_idx, tensor_t &x, const tenso
     ops::linear(_attn_proj_out, attn_out_flat, _weights.attn_o_w[layer_idx], nullptr);
 
     // 2.7 残差连接
-    ensure_tensor(_x_attn, {seqlen, _meta.hs}, _meta.dtype);
-    ops::add(_x_attn, x, _attn_proj_out);
-    x = _x_attn;
+    ops::add(x, x, _attn_proj_out);
 
     // 3. Post-attention norm
     ops::rms_norm(x_norm, x, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
@@ -331,9 +329,7 @@ void Model::forward_transformer_block(size_t layer_idx, tensor_t &x, const tenso
     ops::linear(_mlp_out, _gate, _weights.mlp_down_w[layer_idx], nullptr);
 
     // 5. 残差连接
-    ensure_tensor(_x_mlp, {seqlen, _meta.hs}, _meta.dtype);
-    ops::add(_x_mlp, x, _mlp_out);
-    x = _x_mlp;
+    ops::add(x, x, _mlp_out);
 }
 
 // 送入一批 token_ids, 输出每个位置对整个词表的logits

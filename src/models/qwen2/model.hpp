@@ -99,11 +99,9 @@ private:
     tensor_t _v_full;        // 完整的 V（包含 cache）[total_len, nkvh, dh]
     tensor_t _attn_out;      // Attention 输出 [seqlen, nh, dh]
     tensor_t _attn_proj_out; // Attention 投影输出 [seqlen, hs]
-    tensor_t _x_attn;        // Attention 残差输出 [seqlen, hs]
     tensor_t _gate;          // gate projection, then SwiGLU output [seqlen, di]
     tensor_t _up;            // MLP up [seqlen, di]
     tensor_t _mlp_out;       // MLP 输出 [seqlen, hs]
-    tensor_t _x_mlp;         // MLP 残差输出 [seqlen, hs]
     tensor_t _logits;        // 输出 logits [seqlen, voc]
     tensor_t _pos_ids_q;     // 位置 id [seqlen]
     tensor_t _input_ids_buf; // infer 输入缓存 tokenids[ntoken]
@@ -112,7 +110,7 @@ private:
 
     // 前向传播辅助函数
     void ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype);
-    void forward_transformer_block(size_t layer_idx, tensor_t &x, const tensor_t &x_norm,
+    void forward_transformer_block(size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
                                    size_t seqlen, size_t total_len, tensor_t pos_ids_q);
     void update_kv_cache(size_t layer_idx, tensor_t k_new, tensor_t v_new, size_t seqlen, size_t old_len);
 
