@@ -33,7 +33,8 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     const size_t q_end = min(q_start + static_cast<size_t>(BLOCK_Q), seqlen);
     const size_t q_block_len = q_end - q_start;
     const size_t kv_head = qh * nkvhead / nhead;     // GQA映射
-    const ptrdiff_t diag = static_cast<ptrdiff_t>(total_len) - static_cast<ptrdiff_t>(seqlen);
+    // The last query in this block still has seqlen - q_end positions to its right.
+    const size_t kv_limit = total_len - min(total_len, seqlen - q_end);
 
     extern __shared__ float smem[];
     size_t offset = 0;
@@ -80,9 +81,12 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     }
     __syncthreads();
 
-    for (size_t kv_start = 0; kv_start < total_len; kv_start += BLOCK_KV) {
-        const size_t kv_end = min(kv_start + static_cast<size_t>(BLOCK_KV), total_len);
-        const size_t kv_block_len = kv_end - kv_start;
+    for (size_t kv_start = 0; kv_start < kv_limit; kv_start += BLOCK_KV) {
+        const size_t keys_left = kv_limit - kv_start;
+        const size_t kv_block_len = min(static_cast<size_t>(BLOCK_KV), keys_left);
+        // The causal boundary advances by one key for each query row.
+        const ptrdiff_t first_row_keys =
+            static_cast<ptrdiff_t>(keys_left) - static_cast<ptrdiff_t>(q_block_len - 1);
 
         for (size_t idx = static_cast<size_t>(tid); idx < kv_block_len * d; idx += static_cast<size_t>(num_threads)) {
             const size_t kv_idx = idx / d;
@@ -101,9 +105,8 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         for (size_t idx = static_cast<size_t>(tid); idx < q_block_len * kv_block_len; idx += static_cast<size_t>(num_threads)) {
             const size_t q_idx = idx / kv_block_len;
             const size_t kv_idx = idx % kv_block_len;
-            const ptrdiff_t max_visible_key = static_cast<ptrdiff_t>(q_start + q_idx) + diag;
             const size_t score_offset = q_idx * BLOCK_KV + kv_idx;
-            if (static_cast<ptrdiff_t>(kv_start + kv_idx) > max_visible_key) {
+            if (static_cast<ptrdiff_t>(kv_idx) >= first_row_keys + static_cast<ptrdiff_t>(q_idx)) {
                 s_shared[score_offset] = -INFINITY;
                 continue;
             }
@@ -155,7 +158,9 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
                 continue;
             }
             float acc = alpha * o_shared[idx];
-            for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
+            const ptrdiff_t row_keys = min(first_row_keys + static_cast<ptrdiff_t>(q_idx),
+                                           static_cast<ptrdiff_t>(kv_block_len));
+            for (ptrdiff_t kv_idx = 0; kv_idx < row_keys; ++kv_idx) {
                 acc += s_shared[q_idx * BLOCK_KV + kv_idx] * v_shared[kv_idx * dv + vd];
             }
             o_shared[idx] = acc;

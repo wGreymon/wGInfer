@@ -4,7 +4,7 @@ import os
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 import torch
-from test_utils import random_tensor, check_equal, benchmark
+from test_utils import random_tensor, zero_tensor, check_equal, benchmark
 from wginfer.core import Ops
 
 
@@ -66,6 +66,24 @@ def test_op_self_attention(
         )
 
 
+def test_cuda_causal_boundary(qlen, kvlen, dtype_name):
+    _, zeros = zero_tensor((max(qlen, kvlen), 1, 1), dtype_name, "nvidia")
+    _, values = zero_tensor((kvlen, 1, 1), dtype_name, "nvidia")
+    expected, out = zero_tensor((qlen, 1, 1), dtype_name, "nvidia")
+
+    # Uniform weights over the first n odd numbers give exactly n.
+    # An infinite last value must affect only the last query.
+    host_values = (2 * torch.arange(kvlen) + 1).to(expected.dtype)
+    host_values[-1] = torch.inf
+    values.load(host_values.data_ptr())
+    Ops.self_attention(out, zeros.slice(0, 0, qlen), zeros.slice(0, 0, kvlen), values, 1.0)
+
+    counts = torch.arange(kvlen - qlen + 1, kvlen + 1, device=expected.device).clamp_min(0)
+    expected[:, 0, 0] = counts
+    expected[-1] = torch.inf
+    assert check_equal(out, expected, strict=True)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -109,5 +127,10 @@ if __name__ == "__main__":
             test_op_self_attention(
                 *shape, dtype_name, atol, rtol, args.device, args.profile, value_dim=value_dim
             )
+
+    if args.device == "nvidia":
+        for dtype_name, _, _ in testDtypePrec:
+            test_cuda_causal_boundary(12, 19, dtype_name)
+            test_cuda_causal_boundary(21, 9, dtype_name)
 
     print("\033[92mTest passed!\033[0m\n")
