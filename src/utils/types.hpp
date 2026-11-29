@@ -105,6 +105,19 @@ inline float bf16_to_f32(bf16_t val) {
     return value;
 }
 
+inline bf16_t f32_to_bf16(float val) {
+    uint32_t bits;
+    std::memcpy(&bits, &val, sizeof(bits));
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        // Set the quiet bit even when the payload is entirely in the discarded half.
+        bits |= 0x00400000u;
+    } else {
+        // At a midpoint, increment only if the retained low bit is odd.
+        bits += 0x7fffu + ((bits >> 16) & 1u);
+    }
+    return bf16_t{static_cast<uint16_t>(bits >> 16)};
+}
+
 template <typename TypeTo, typename TypeFrom>
 TypeTo cast(TypeFrom val) {
     if constexpr (std::is_same<TypeTo, TypeFrom>::value) {
@@ -117,10 +130,8 @@ TypeTo cast(TypeFrom val) {
         return _f16_to_f32(val);
     } else if constexpr (std::is_same<TypeFrom, fp16_t>::value && !std::is_same<TypeTo, float>::value) {
         return static_cast<TypeTo>(_f16_to_f32(val));
-    } else if constexpr (std::is_same<TypeTo, bf16_t>::value && std::is_same<TypeFrom, float>::value) {
-        return _f32_to_bf16(val);
-    } else if constexpr (std::is_same<TypeTo, bf16_t>::value && !std::is_same<TypeFrom, float>::value) {
-        return _f32_to_bf16(static_cast<float>(val));
+    } else if constexpr (std::is_same<TypeTo, bf16_t>::value) {
+        return f32_to_bf16(static_cast<float>(val));
     } else if constexpr (std::is_same<TypeFrom, bf16_t>::value) {
         return static_cast<TypeTo>(bf16_to_f32(val));
     } else {

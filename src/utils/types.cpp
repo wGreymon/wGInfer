@@ -68,24 +68,12 @@ fp16_t _f32_to_f16(float val) {
     return fp16_t{static_cast<uint16_t>(sign | (encoded_exponent + rounded))};
 }
 
-// Older binaries call this symbol directly.
+// Older binaries call these conversion symbols directly.
 float _bf16_to_f32(bf16_t val) {
     return bf16_to_f32(val);
 }
 
 bf16_t _f32_to_bf16(float val) {
-    uint32_t bits32;
-    std::memcpy(&bits32, &val, sizeof(bits32));
-
-    if ((bits32 & 0x7fffffff) > 0x7f800000) {
-        // Keep the sign and available payload bits, including when the payload was all low bits.
-        return bf16_t{static_cast<uint16_t>((bits32 >> 16) | 0x40)};
-    }
-    const uint32_t rounding_bias = 0x00007FFF + // 0111 1111 1111 1111
-                                   ((bits32 >> 16) & 1);
-
-    uint16_t bf16_bits = static_cast<uint16_t>((bits32 + rounding_bias) >> 16);
-
-    return bf16_t{bf16_bits};
+    return f32_to_bf16(val);
 }
 } // namespace wginfer::utils

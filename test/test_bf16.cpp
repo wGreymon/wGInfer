@@ -19,8 +19,10 @@ static void checkEncoding(uint32_t bits, unsigned expected) {
     float value;
     std::memcpy(&value, &bits, sizeof(value));
     const unsigned actual = wginfer::utils::cast<wginfer::bf16_t>(value)._v;
-    if (actual != expected) {
-        std::fprintf(stderr, "%08x encoded as %04x, expected %04x\n", bits, actual, expected);
+    const unsigned out_of_line = wginfer::utils::_f32_to_bf16(value)._v;
+    if (actual != expected || out_of_line != expected) {
+        std::fprintf(stderr, "%08x encoded as %04x (library %04x), expected %04x\n",
+                     bits, actual, out_of_line, expected);
         std::exit(EXIT_FAILURE);
     }
 }
