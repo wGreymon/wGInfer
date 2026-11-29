@@ -25,6 +25,8 @@ def torch_self_attention(attn_val, query, key, value, scale):
     attn_weight = query @ key.transpose(-2, -1) * scale
     attn_weight += attn_bias
     attn_weight = torch.softmax(attn_weight, dim=-1)
+    if L > S:
+        attn_weight[..., : L - S, :] = 0  # These queries have no visible key.
     attn_val.copy_((attn_weight @ value).transpose(-2, -3))
 
 
@@ -39,16 +41,19 @@ def test_op_self_attention(
     rtol=1e-5,
     device_name="cpu",
     profile=False,
+    value_dim=None,
 ):
+    if value_dim is None:
+        value_dim = hd
     print(
-        f"   qlen={qlen} kvlen={kvlen} nh={nh} nkvh={nkvh} hd={hd} dtype <{dtype_name}>"
+        f"   qlen={qlen} kvlen={kvlen} nh={nh} nkvh={nkvh} hd={hd} dv={value_dim} dtype <{dtype_name}>"
     )
     q, q_ = random_tensor((qlen, nh, hd), dtype_name, device_name)
     k, k_ = random_tensor((kvlen, nkvh, hd), dtype_name, device_name)
-    v, v_ = random_tensor((kvlen, nkvh, hd), dtype_name, device_name)
+    v, v_ = random_tensor((kvlen, nkvh, value_dim), dtype_name, device_name)
     scale = 1.0 / (hd**0.5)
 
-    attn_val, attn_val_ = random_tensor((qlen, nh, hd), dtype_name, device_name)
+    attn_val, attn_val_ = random_tensor((qlen, nh, value_dim), dtype_name, device_name)
     torch_self_attention(attn_val, q, k, v, scale)
     Ops.self_attention(attn_val_, q_, k_, v_, scale)
     assert check_equal(attn_val_, attn_val, atol=atol, rtol=rtol)
@@ -76,10 +81,14 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     testShapes = [
-        # qlen, kvlen, nh, nkvh, hd
-        (2, 2, 1, 1, 4),
-        (5, 11, 4, 2, 8),
+        # qlen, kvlen, nh, nkvh, hd, value_dim
+        (2, 2, 1, 1, 4, 4),
+        (5, 11, 4, 2, 8, 8),
     ]
+    if args.device == "nvidia":
+        # Value columns span multiple passes through a block, with a partial query tile.
+        testShapes.extend([(1, 19, 4, 2, 32, 131), (7, 19, 4, 2, 32, 131)])
+        testShapes.append((11, 3, 4, 1, 7, 9))  # Includes fully masked query rows.
     allDtypePrec = [
         # type, atol, rtol
         ("f32", 1e-5, 1e-5),
@@ -95,10 +104,10 @@ if __name__ == "__main__":
         testDtypePrec = [x for x in allDtypePrec if x[0] == args.dtype]
 
     print(f"Testing Ops.self_attention on {args.device}")
-    for shape in testShapes:
+    for *shape, value_dim in testShapes:
         for dtype_name, atol, rtol in testDtypePrec:
             test_op_self_attention(
-                *shape, dtype_name, atol, rtol, args.device, args.profile
+                *shape, dtype_name, atol, rtol, args.device, args.profile, value_dim=value_dim
             )
 
     print("\033[92mTest passed!\033[0m\n")

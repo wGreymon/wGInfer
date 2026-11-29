@@ -53,7 +53,7 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     float *o_shared = smem + offset;
     offset += BLOCK_Q * dv;
 
-    float *m_shared = smem + offset;
+    float *rescale_shared = smem + offset;
     offset += BLOCK_Q;
 
     float *l_shared = smem + offset;
@@ -61,9 +61,11 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     const int tid = threadIdx.x;
     const int num_threads = blockDim.x;
 
-    for (size_t idx = static_cast<size_t>(tid); idx < q_block_len; idx += static_cast<size_t>(num_threads)) {
-        m_shared[idx] = -INFINITY;
-        l_shared[idx] = 0.0f;
+    // One thread owns each row's softmax across KV tiles.
+    const size_t row = static_cast<size_t>(tid);
+    float row_max = -INFINITY;
+    if (row < q_block_len) {
+        l_shared[row] = 0.0f;
     }
     for (size_t idx = static_cast<size_t>(tid); idx < q_block_len * dv; idx += static_cast<size_t>(num_threads)) {
         o_shared[idx] = 0.0f;
@@ -116,40 +118,47 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
         }
         __syncthreads();
 
-        for (size_t q_idx = static_cast<size_t>(tid); q_idx < q_block_len; q_idx += static_cast<size_t>(num_threads)) {
-            float m_old = m_shared[q_idx];
-            float l_old = l_shared[q_idx];
+        if (row < q_block_len) {
+            float l_old = l_shared[row];
             float m_ij = -INFINITY;
-            const size_t score_row = q_idx * BLOCK_KV;
+            const size_t score_row = row * BLOCK_KV;
 
             for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
                 m_ij = fmaxf(m_ij, s_shared[score_row + kv_idx]);
             }
 
-            const float m_new = fmaxf(m_old, m_ij);
-            if (!isfinite(m_new)) {
+            const float m_new = fmaxf(row_max, m_ij);
+            if (isfinite(m_new)) {
+                const float alpha = (l_old == 0.0f) ? 0.0f : expf(row_max - m_new);
+                float p_sum = 0.0f;
+                for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
+                    const float p_ij = expf(s_shared[score_row + kv_idx] - m_new);
+                    s_shared[score_row + kv_idx] = p_ij;
+                    p_sum += p_ij;
+                }
+                row_max = m_new;
+                l_shared[row] = alpha * l_old + p_sum;
+                rescale_shared[row] = alpha;
+            } else {
+                // No finite maximum yet. Leave this row's accumulator untouched.
+                rescale_shared[row] = -1.0f;
+            }
+        }
+        __syncthreads();
+
+        // Adjacent threads accumulate adjacent value columns in the same key order.
+        for (size_t idx = static_cast<size_t>(tid); idx < q_block_len * dv; idx += num_threads) {
+            const size_t q_idx = idx / dv;
+            const size_t vd = idx % dv;
+            const float alpha = rescale_shared[q_idx];
+            if (alpha < 0.0f) {
                 continue;
             }
-
-            const float alpha = (l_old == 0.0f) ? 0.0f : expf(m_old - m_new);
-            float p_sum = 0.0f;
+            float acc = alpha * o_shared[idx];
             for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
-                const float p_ij = expf(s_shared[score_row + kv_idx] - m_new);
-                s_shared[score_row + kv_idx] = p_ij;
-                p_sum += p_ij;
+                acc += s_shared[q_idx * BLOCK_KV + kv_idx] * v_shared[kv_idx * dv + vd];
             }
-
-            const size_t out_base = q_idx * dv;
-            for (size_t vd = 0; vd < dv; ++vd) {
-                float acc = alpha * o_shared[out_base + vd];
-                for (size_t kv_idx = 0; kv_idx < kv_block_len; ++kv_idx) {
-                    acc += s_shared[score_row + kv_idx] * v_shared[kv_idx * dv + vd];
-                }
-                o_shared[out_base + vd] = acc;
-            }
-
-            m_shared[q_idx] = m_new;
-            l_shared[q_idx] = alpha * l_old + p_sum;
+            o_shared[idx] = acc;
         }
         __syncthreads();
     }
@@ -184,6 +193,7 @@ static void launch_flash_attention(std::byte *attn_val,
     constexpr int block_q = 4;
     constexpr int block_kv = 8;
     constexpr int block_size = 128;
+    static_assert(block_q <= block_size, "Each query row needs a softmax thread");
     const dim3 grid_dim(CEIL(seqlen, static_cast<size_t>(block_q)), nhead, 1);
     const size_t smem_bytes = sizeof(float) * (block_q * d + block_kv * d + block_kv * dv +
                                                block_q * block_kv + block_q * dv + 2 * block_q);
