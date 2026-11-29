@@ -102,7 +102,7 @@ def build_input_ids(tokenizer, prompt, input_tokens=None):
     suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
     template_tokens = len(prefix_ids) + len(suffix_ids)
     if input_tokens < template_tokens:
-        raise ValueError(f"--input-tokens must be at least {template_tokens} for this chat template")
+        raise ValueError(f"--isl must be at least {template_tokens} for this chat template")
     content = tokenizer.encode(prompt + "\n", add_special_tokens=False)
     copies, tail = divmod(input_tokens - template_tokens, len(content))
     return prefix_ids + content * copies + content[:tail] + suffix_ids
@@ -258,7 +258,7 @@ def parse_rows_from_json(rows):
 
 def run_backend_only(args):
     prompt_names = parse_csv(args.prompts)
-    max_new_tokens_list = parse_csv(args.max_new_tokens, int)
+    max_new_tokens_list = parse_csv(args.osl, int)
 
     for name in prompt_names:
         if name not in PROMPTS:
@@ -272,7 +272,7 @@ def run_backend_only(args):
     else:
         raise ValueError(f"Unknown backend_only value: {args.backend_only}")
 
-    cases = build_cases(tokenizer, prompt_names, max_new_tokens_list, args.input_tokens)
+    cases = build_cases(tokenizer, prompt_names, max_new_tokens_list, args.isl)
     rows = benchmark_backend(
         args.backend_only, tokenizer, model, cases, args.warmup, args.repeat,
         args.top_k, args.top_p, args.temperature, args.device, args.ignore_eos,
@@ -292,8 +292,8 @@ def run_backend_subprocess(args, backend, model_path):
         args.device,
         "--prompts",
         args.prompts,
-        "--max-new-tokens",
-        args.max_new_tokens,
+        "--osl",
+        args.osl,
         "--warmup",
         str(args.warmup),
         "--repeat",
@@ -307,8 +307,8 @@ def run_backend_subprocess(args, backend, model_path):
         "--model",
         str(model_path),
     ]
-    if args.input_tokens is not None:
-        cmd.extend(["--input-tokens", str(args.input_tokens)])
+    if args.isl is not None:
+        cmd.extend(["--isl", str(args.isl)])
     if args.ignore_eos:
         cmd.append("--ignore-eos")
 
@@ -337,8 +337,10 @@ def main():
     parser.add_argument("--model-type", default="qwen2", choices=wginfer.models.supported_model_types(), type=str)
     parser.add_argument("--device", default="nvidia", choices=["cpu", "nvidia", "metax"], type=str)
     parser.add_argument("--prompts", default="short,medium,long", type=str)
-    parser.add_argument("--input-tokens", type=int, help="Exact token count for each prompt, including its chat template")
-    parser.add_argument("--max-new-tokens", default="32,64,128", type=str)
+    parser.add_argument("--isl", "--input-tokens", type=int,
+                        help="Input sequence length in tokens, including the chat template")
+    parser.add_argument("--osl", "--max-new-tokens", default="32,64,128",
+                        help="Output sequence lengths in tokens (comma-separated budgets, exact with --ignore-eos)")
     parser.add_argument("--ignore-eos", action="store_true", help="Generate the full output budget on both backends")
     parser.add_argument("--warmup", default=2, type=int)
     parser.add_argument("--repeat", default=3, type=int)
@@ -347,8 +349,8 @@ def main():
     parser.add_argument("--temperature", default=1.0, type=float)
     parser.add_argument("--backend-only", choices=["torch", "wginfer"], default=None)
     args = parser.parse_args()
-    if args.input_tokens is not None and args.input_tokens < 1:
-        parser.error("--input-tokens must be positive")
+    if args.isl is not None and args.isl < 1:
+        parser.error("--isl must be positive")
 
     if args.backend_only is not None:
         run_backend_only(args)
@@ -356,7 +358,7 @@ def main():
 
     model_path = resolve_model_path(args.model)
     prompt_names = parse_csv(args.prompts)
-    max_new_tokens_list = parse_csv(args.max_new_tokens, int)
+    max_new_tokens_list = parse_csv(args.osl, int)
     for name in prompt_names:
         if name not in PROMPTS:
             raise ValueError(f"Unknown prompt preset: {name}. Valid keys: {list(PROMPTS.keys())}")
