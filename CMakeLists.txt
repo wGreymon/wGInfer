@@ -308,3 +308,11 @@ install(
     RUNTIME DESTINATION .
     ARCHIVE DESTINATION .
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_fp16 test/test_fp16.cpp)
+    target_include_directories(test_fp16 PRIVATE src)
+    target_link_libraries(test_fp16 PRIVATE wginfer)
+    add_test(NAME fp16_conversion COMMAND test_fp16)
+endif()

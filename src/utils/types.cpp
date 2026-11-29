@@ -38,29 +38,34 @@ float _f16_to_f32(fp16_t val) {
 }
 
 fp16_t _f32_to_f16(float val) {
-    uint32_t f32;
-    memcpy(&f32, &val, sizeof(f32));               // Read the bits of the float32
-    uint16_t sign = (f32 >> 16) & 0x8000;          // Extract the sign bit
-    int32_t exponent = ((f32 >> 23) & 0xFF) - 127; // Extract and de-bias the exponent
-    uint32_t mantissa = f32 & 0x7FFFFF;            // Extract the mantissa (fraction part)
+    uint32_t bits;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const uint16_t sign = (bits >> 16) & 0x8000;
+    const int exponent = static_cast<int>((bits >> 23) & 0xff) - 127;
+    const uint32_t fraction = bits & 0x7fffff;
 
-    if (exponent >= 16) { // Special cases for Inf and NaN
-        // NaN
-        if (exponent == 128 && mantissa != 0) {
-            return fp16_t{static_cast<uint16_t>(sign | 0x7E00)};
-        }
-        // Infinity
-        return fp16_t{static_cast<uint16_t>(sign | 0x7C00)};
-    } else if (exponent >= -14) { // Normalized case
-        return fp16_t{(uint16_t)(sign | ((exponent + 15) << 10) | (mantissa >> 13))};
-    } else if (exponent >= -24) {
-        mantissa |= 0x800000; // Add implicit leading 1
-        mantissa >>= (-14 - exponent);
-        return fp16_t{(uint16_t)(sign | (mantissa >> 13))};
-    } else {
-        // Too small for subnormal: return signed zero
-        return fp16_t{(uint16_t)sign};
+    if (exponent > 15) {
+        const bool is_nan = exponent == 128 && fraction != 0;
+        return fp16_t{static_cast<uint16_t>(sign | (is_nan ? 0x7e00 : 0x7c00))};
     }
+    if (exponent < -25) {
+        return fp16_t{sign};
+    }
+
+    // For subnormals, shift the implicit leading one into the fraction before rounding.
+    uint32_t significand = fraction;
+    unsigned shift = 13;
+    uint32_t encoded_exponent = 0;
+    if (exponent < -14) {
+        significand |= 1u << 23;
+        shift += -14 - exponent;
+    } else {
+        encoded_exponent = static_cast<uint32_t>(exponent + 15) << 10;
+    }
+    // Half an ULP minus one rounds up above the midpoint. At a tie the low bit picks even.
+    const uint32_t bias = ((1u << (shift - 1)) - 1) + ((significand >> shift) & 1);
+    const uint32_t rounded = (significand + bias) >> shift;
+    return fp16_t{static_cast<uint16_t>(sign | (encoded_exponent + rounded))};
 }
 
 float _bf16_to_f32(bf16_t val) {
