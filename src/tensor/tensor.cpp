@@ -97,6 +97,22 @@ tensor_t Tensor::fromWorkspace(core::StorageWorkspace &workspace, const std::vec
     return tensor_t(new Tensor(std::move(meta), std::move(storage)));
 }
 
+tensor_t TensorBuffer::get(const std::vector<size_t> &shape, wginferDataType_t dtype,
+                           wginferDeviceType_t device_type, int device) {
+    if (!_tensor || _tensor->deviceType() != device_type || _tensor->deviceId() != device) {
+        _tensor = Tensor::create(shape, dtype, device_type, device);
+    } else if (_tensor->shape() != shape || _tensor->dtype() != dtype) {
+        auto meta = contiguousMeta(shape, dtype);
+        const size_t bytes = checkedProduct(meta.numel, utils::dsize(dtype), "Tensor byte size exceeds size_t");
+        auto storage = _tensor->_storage;
+        if (bytes > storage->size()) {
+            storage = storage->allocateLike(bytes);
+        }
+        _tensor = tensor_t(new Tensor(std::move(meta), std::move(storage)));
+    }
+    return _tensor;
+}
+
 std::byte *Tensor::data() {
     return _storage->memory() + _offset;
 }

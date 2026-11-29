@@ -19,6 +19,7 @@ struct TensorMeta {
 // 物理上组织张量：storage
 class Tensor {
 private:
+    friend class TensorBuffer;
     TensorMeta _meta;
     core::storage_t _storage;
     size_t _offset; // 以字节为单位，记录该张量在storage中的起始位置(一个storage存储不同的张量)
@@ -71,6 +72,17 @@ public:
     // Challenging features
     tensor_t reshape(const std::vector<size_t> &shape) const;
     tensor_t to(wginferDeviceType_t device_type, int device = -1) const;
+};
+
+// Scratch storage for one ordered execution stream. Each shape gets a contiguous
+// view. Earlier views retain their shape and can share bytes with later outputs.
+class TensorBuffer {
+public:
+    tensor_t get(const std::vector<size_t> &shape, wginferDataType_t dtype,
+                 wginferDeviceType_t device_type = WGINFER_DEVICE_CPU, int device = 0);
+
+private:
+    tensor_t _tensor;
 };
 
 } // namespace wginfer

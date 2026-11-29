@@ -189,6 +189,10 @@ KVCacheStats Model::kv_cache_stats() const {
     return {_cache_len, reserved_bytes};
 }
 
+tensor_t Model::activation(TensorBuffer &buffer, const std::vector<size_t> &shape) {
+    return buffer.get(shape, _meta.dtype, _device_type, _device_id);
+}
+
 // 有就复用，没有就创建
 void Model::ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype) {
     const bool need_new = (!tensor)
@@ -252,66 +256,66 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
     // K weight: [nkvh * dh, hs], output: [seqlen, nkvh * dh]
     // V weight: [nkvh * dh, hs], output: [seqlen, nkvh * dh]
 
-    ensure_tensor(_q_flat, {seqlen, _meta.nh * _meta.dh}, _meta.dtype);
-    ensure_tensor(_k_flat, {seqlen, _meta.nkvh * _meta.dh}, _meta.dtype);
-    ensure_tensor(_v_flat, {seqlen, _meta.nkvh * _meta.dh}, _meta.dtype);
+    auto q_flat = activation(_q_flat, {seqlen, _meta.nh * _meta.dh});
+    auto k_flat = activation(_k_flat, {seqlen, _meta.nkvh * _meta.dh});
+    auto v_flat = activation(_v_flat, {seqlen, _meta.nkvh * _meta.dh});
 
-    ops::linear(_q_flat, x_norm, _weights.attn_q_w[layer_idx], optional_bias(_weights.attn_q_b[layer_idx]));
-    ops::linear(_k_flat, x_norm, _weights.attn_k_w[layer_idx], optional_bias(_weights.attn_k_b[layer_idx]));
-    ops::linear(_v_flat, x_norm, _weights.attn_v_w[layer_idx], optional_bias(_weights.attn_v_b[layer_idx]));
+    ops::linear(q_flat, x_norm, _weights.attn_q_w[layer_idx], optional_bias(_weights.attn_q_b[layer_idx]));
+    ops::linear(k_flat, x_norm, _weights.attn_k_w[layer_idx], optional_bias(_weights.attn_k_b[layer_idx]));
+    ops::linear(v_flat, x_norm, _weights.attn_v_w[layer_idx], optional_bias(_weights.attn_v_b[layer_idx]));
 
     // Reshape: [seqlen, nh * dh] -> [seqlen, nh, dh]
-    _q = _q_flat->view({seqlen, _meta.nh, _meta.dh});
-    _k = _k_flat->view({seqlen, _meta.nkvh, _meta.dh});
-    _v = _v_flat->view({seqlen, _meta.nkvh, _meta.dh});
+    _q = q_flat->view({seqlen, _meta.nh, _meta.dh});
+    _k = k_flat->view({seqlen, _meta.nkvh, _meta.dh});
+    _v = v_flat->view({seqlen, _meta.nkvh, _meta.dh});
 
     // 2.2 RoPE（只处理本轮新增 token）
-    ensure_tensor(_q_rope, {seqlen, _meta.nh, _meta.dh}, _meta.dtype);
-    ensure_tensor(_k_rope_new, {seqlen, _meta.nkvh, _meta.dh}, _meta.dtype);
-    ops::rope(_k_rope_new, _k, pos_ids_q, _meta.theta);
-    ops::rope(_q_rope, _q, pos_ids_q, _meta.theta);
+    auto q_rope = activation(_q_rope, {seqlen, _meta.nh, _meta.dh});
+    auto k_rope = activation(_k_rope_new, {seqlen, _meta.nkvh, _meta.dh});
+    ops::rope(k_rope, _k, pos_ids_q, _meta.theta);
+    ops::rope(q_rope, _q, pos_ids_q, _meta.theta);
 
     // 2.3 更新 KV Cache（K 使用 RoPE 后结果，V 保持原值）
     size_t old_len = total_len - seqlen;
-    update_kv_cache(layer_idx, _k_rope_new, _v, seqlen, old_len);
+    update_kv_cache(layer_idx, k_rope, _v, seqlen, old_len);
 
     // 2.4 准备完整的 K 和 V（包含 cache）
     _k_full = _k_cache[layer_idx]->slice(0, 0, total_len);
     _v_full = _v_cache[layer_idx]->slice(0, 0, total_len);
 
     // 2.5 Self-attention
-    ensure_tensor(_attn_out, {seqlen, _meta.nh, _meta.dh}, _meta.dtype);
+    auto attn_out = activation(_attn_out, {seqlen, _meta.nh, _meta.dh});
     float scale = 1.0f / std::sqrt(static_cast<float>(_meta.dh));
-    ops::self_attention(_attn_out, _q_rope, _k_full, _v_full, scale);
+    ops::self_attention(attn_out, q_rope, _k_full, _v_full, scale);
 
     // 2.6 Attention output projection
     // attn_out: [seqlen, nh, dh] -> [seqlen, nh * dh]
-    tensor_t attn_out_flat = _attn_out->view({seqlen, _meta.nh * _meta.dh});
-    ensure_tensor(_attn_proj_out, {seqlen, _meta.hs}, _meta.dtype);
-    ops::linear(_attn_proj_out, attn_out_flat, _weights.attn_o_w[layer_idx], nullptr);
+    tensor_t attn_out_flat = attn_out->view({seqlen, _meta.nh * _meta.dh});
+    auto attn_proj = activation(_attn_proj_out, {seqlen, _meta.hs});
+    ops::linear(attn_proj, attn_out_flat, _weights.attn_o_w[layer_idx], nullptr);
 
     // 2.7 残差连接
-    ops::add(x, x, _attn_proj_out);
+    ops::add(x, x, attn_proj);
 
     // 3. Post-attention norm
     ops::rms_norm(x_norm, x, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
 
     // 4. MLP
     // x_norm: [seqlen, hs]
-    ensure_tensor(_gate, {seqlen, _meta.di}, _meta.dtype);
-    ensure_tensor(_up, {seqlen, _meta.di}, _meta.dtype);
+    auto gate = activation(_gate, {seqlen, _meta.di});
+    auto up = activation(_up, {seqlen, _meta.di});
 
-    ops::linear(_gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
-    ops::linear(_up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
+    ops::linear(gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
+    ops::linear(up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
 
     // SwiGLU is the last reader of the gate projection.
-    ops::swiglu(_gate, _gate, _up);
+    ops::swiglu(gate, gate, up);
 
-    ensure_tensor(_mlp_out, {seqlen, _meta.hs}, _meta.dtype);
-    ops::linear(_mlp_out, _gate, _weights.mlp_down_w[layer_idx], nullptr);
+    auto mlp_out = activation(_mlp_out, {seqlen, _meta.hs});
+    ops::linear(mlp_out, gate, _weights.mlp_down_w[layer_idx], nullptr);
 
     // 5. 残差连接
-    ops::add(x, x, _mlp_out);
+    ops::add(x, x, mlp_out);
 }
 
 tensor_t Model::acquire_step_ids(size_t seqlen) {
@@ -332,8 +336,8 @@ tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
 tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, const tensor_t &position_ids,
                                          size_t seqlen, size_t total_len, size_t output_rows) {
     // 1. Embedding
-    ensure_tensor(_x, {seqlen, _meta.hs}, _meta.dtype);
-    ops::embedding(_x, input_ids, _weights.in_embed);
+    auto x = activation(_x, {seqlen, _meta.hs});
+    ops::embedding(x, input_ids, _weights.in_embed);
 
     // 2. 本轮所有层复用同一份 pos_ids（避免每层重复构造与拷贝）
     size_t start_pos = total_len - seqlen;
@@ -352,15 +356,15 @@ tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, const tensor
     if (!_norm_workspace) {
         _norm_workspace = std::make_shared<core::StorageWorkspace>(core::context().runtime());
     }
-    auto x_norm = Tensor::fromWorkspace(*_norm_workspace, _x->shape(), _x->dtype());
+    auto x_norm = Tensor::fromWorkspace(*_norm_workspace, x->shape(), x->dtype());
 
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
-        forward_transformer_block(i, _x, x_norm, seqlen, total_len, position_ids);
+        forward_transformer_block(i, x, x_norm, seqlen, total_len, position_ids);
     }
 
     // The output norm and vocabulary projection operate independently on each row.
-    auto hidden = _x;
+    auto hidden = x;
     if (output_rows < seqlen) {
         hidden = hidden->slice(0, seqlen - output_rows, seqlen);
         x_norm = x_norm->slice(0, 0, output_rows);

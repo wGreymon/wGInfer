@@ -78,29 +78,30 @@ private:
     size_t _cache_len;              // 当前 cache 长度
 
     // 临时张量（避免重复分配）
-    tensor_t _x;             // 当前隐藏状态 [seqlen, hs]
+    TensorBuffer _x;         // 当前隐藏状态 [seqlen, hs]
     std::shared_ptr<core::StorageWorkspace> _norm_workspace;
-    tensor_t _q_flat;        // [seqlen, nh * dh]
-    tensor_t _k_flat;        // [seqlen, nkvh * dh]
-    tensor_t _v_flat;        // [seqlen, nkvh * dh]
+    TensorBuffer _q_flat;    // [seqlen, nh * dh]
+    TensorBuffer _k_flat;    // [seqlen, nkvh * dh]
+    TensorBuffer _v_flat;    // [seqlen, nkvh * dh]
     tensor_t _q;             // Query [seqlen, nh, dh]
     tensor_t _k;             // Key [seqlen, nkvh, dh]
     tensor_t _v;             // Value [seqlen, nkvh, dh]
-    tensor_t _q_rope;        // [seqlen, nh, dh]
-    tensor_t _k_rope_new;    // [seqlen, nkvh, dh]
+    TensorBuffer _q_rope;    // [seqlen, nh, dh]
+    TensorBuffer _k_rope_new; // [seqlen, nkvh, dh]
     tensor_t _k_full;        // 完整的 K（包含 cache）[total_len, nkvh, dh]
     tensor_t _v_full;        // 完整的 V（包含 cache）[total_len, nkvh, dh]
-    tensor_t _attn_out;      // Attention 输出 [seqlen, nh, dh]
-    tensor_t _attn_proj_out; // Attention 投影输出 [seqlen, hs]
-    tensor_t _gate;          // gate projection, then SwiGLU output [seqlen, di]
-    tensor_t _up;            // MLP up [seqlen, di]
-    tensor_t _mlp_out;       // MLP 输出 [seqlen, hs]
+    TensorBuffer _attn_out;      // Attention 输出 [seqlen, nh, dh]
+    TensorBuffer _attn_proj_out; // Attention 投影输出 [seqlen, hs]
+    TensorBuffer _gate;          // gate projection, then SwiGLU output [seqlen, di]
+    TensorBuffer _up;            // MLP up [seqlen, di]
+    TensorBuffer _mlp_out;       // MLP 输出 [seqlen, hs]
     tensor_t _logits;        // 输出 logits [output_rows, voc]
     std::shared_ptr<core::StorageWorkspace> _step_ids_workspace;
     tensor_t _max_idx;       // argmax 索引缓存 [1]
     tensor_t _max_val;       // argmax 值缓存 [1]
 
     // 前向传播辅助函数
+    tensor_t activation(TensorBuffer &buffer, const std::vector<size_t> &shape);
     tensor_t acquire_step_ids(size_t seqlen);
     tensor_t forward_with_output_rows(const tensor_t &input_ids, const tensor_t &position_ids,
                                       size_t seqlen, size_t total_len, size_t output_rows);

@@ -321,6 +321,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_bf16 PRIVATE wginfer)
     add_test(NAME bf16_conversion COMMAND test_bf16)
 
+    add_executable(test_tensor_buffer test/test_tensor_buffer.cpp)
+    target_include_directories(test_tensor_buffer PRIVATE src)
+    target_link_libraries(test_tensor_buffer PRIVATE wginfer)
+    add_test(NAME tensor_buffer COMMAND test_tensor_buffer)
+
     add_executable(test_qwen2_forward_ids test/test_qwen2_forward_ids.cpp)
     target_include_directories(test_qwen2_forward_ids PRIVATE src)
     target_link_libraries(test_qwen2_forward_ids PRIVATE wginfer)
