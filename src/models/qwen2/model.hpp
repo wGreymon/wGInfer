@@ -10,6 +10,7 @@
 #include "../../tensor/tensor.hpp"
 
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace wginfer::models::qwen2 {
@@ -64,30 +65,45 @@ struct KVCacheStats {
     size_t reserved_bytes; // K/V tensor storage across all layers
 };
 
+class Model;
+
+// A request uses one model's weights and execution workspace. The model must outlive it.
+class Request {
+    friend class Model;
+    Model &_model;
+    std::vector<tensor_t> _keys, _values;
+    size_t _length = 0;
+
+    explicit Request(Model &model);
+    void check_append(size_t count) const;
+
+public:
+    Request(const Request &) = delete;
+    Request &operator=(const Request &) = delete;
+    int64_t infer(const int64_t *ids, size_t count, int top_k = 1, float top_p = 1, float temperature = 1);
+    void reset_cache();
+    KVCacheStats kv_cache_stats() const;
+};
+
 // 模型类
 class Model {
+    friend class Request;
 private:
     ModelMeta _meta;
     ModelWeights _weights;
     wginferDeviceType_t _device_type;
     int _device_id;
 
-    // KV Cache: 每层的 K 和 V
-    std::vector<tensor_t> _k_cache; // [nlayer] x [maxseq, nkvh, dh]
-    std::vector<tensor_t> _v_cache; // [nlayer] x [maxseq, nkvh, dh]
-    size_t _cache_len;              // 当前 cache 长度
+    std::mutex _execution;
+    Request _default_request;
 
     // 临时张量（避免重复分配）
     TensorBuffer _x;         // 当前隐藏状态 [seqlen, hs]
     std::shared_ptr<core::StorageWorkspace> _norm_workspace;
     TensorBuffer _q_flat;    // [seqlen, nh * dh]
     TensorBuffer _k_flat;    // [seqlen, nkvh * dh]
-    TensorBuffer _v_flat;    // [seqlen, nkvh * dh]
     TensorBuffer _qkv;       // Packed projection [seqlen, nh + 2 * nkvh, dh]
     TensorBuffer _q_rope;    // [seqlen, nh, dh]
-    TensorBuffer _k_rope_new; // [seqlen, nkvh, dh]
-    tensor_t _k_full;        // 完整的 K（包含 cache）[total_len, nkvh, dh]
-    tensor_t _v_full;        // 完整的 V（包含 cache）[total_len, nkvh, dh]
     TensorBuffer _attn_out;      // Attention 输出 [seqlen, nh, dh]
     TensorBuffer _attn_proj_out; // Attention 投影输出 [seqlen, hs]
     TensorBuffer _gate;          // gate projection, then SwiGLU output [seqlen, di]
@@ -101,12 +117,12 @@ private:
     // 前向传播辅助函数
     tensor_t activation(TensorBuffer &buffer, const std::vector<size_t> &shape);
     tensor_t acquire_step_ids(size_t seqlen);
-    tensor_t forward_with_output_rows(const tensor_t &input_ids, const tensor_t &position_ids,
+    int64_t infer(Request &request, const int64_t *ids, size_t count, int top_k, float top_p, float temperature);
+    tensor_t forward_with_output_rows(Request &request, const tensor_t &input_ids, const tensor_t &position_ids,
                                       size_t seqlen, size_t total_len, size_t output_rows);
     void ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype);
-    void forward_transformer_block(size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
+    void forward_transformer_block(Request &request, size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
                                    size_t seqlen, size_t total_len, tensor_t pos_ids_q);
-    void update_kv_cache(size_t layer_idx, tensor_t k_new, tensor_t v_new, size_t seqlen, size_t old_len);
 
 public:
     Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id);
@@ -126,6 +142,8 @@ public:
         int top_k = 1,
         float top_p = 1.0f,
         float temperature = 1.0f);
+
+    std::unique_ptr<Request> create_request();
 
     // 重置 KV Cache
     void reset_cache();

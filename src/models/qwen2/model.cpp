@@ -144,18 +144,7 @@ int64_t sample_from_logits(
 } // namespace
 
 Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id)
-    : _meta(meta), _device_type(device_type), _device_id(device_id), _cache_len(0) {
-
-    // 初始化 KV Cache，每层都有KV Cache
-    _k_cache.resize(_meta.nlayer);
-    _v_cache.resize(_meta.nlayer);
-    for (size_t i = 0; i < _meta.nlayer; ++i) {
-        _k_cache[i] = Tensor::create({_meta.maxseq, _meta.nkvh, _meta.dh},
-                                     _meta.dtype, _device_type, _device_id);
-        _v_cache[i] = Tensor::create({_meta.maxseq, _meta.nkvh, _meta.dh},
-                                     _meta.dtype, _device_type, _device_id);
-    }
-
+    : _meta(meta), _device_type(device_type), _device_id(device_id), _default_request(*this) {
     // 初始化权重数组
     _weights.attn_norm_w.resize(_meta.nlayer);
     _weights.attn_q_w.resize(_meta.nlayer);
@@ -175,19 +164,47 @@ Model::~Model() {
     // 智能指针会自动管理内存
 }
 
-void Model::reset_cache() {
-    _cache_len = 0;
+Request::Request(Model &model) : _model(model) {
+    const auto &m = model.meta();
+    for (size_t i = 0; i < m.nlayer; ++i) {
+        _keys.push_back(Tensor::create({m.maxseq, m.nkvh, m.dh}, m.dtype, model._device_type, model._device_id));
+        _values.push_back(Tensor::create({m.maxseq, m.nkvh, m.dh}, m.dtype, model._device_type, model._device_id));
+    }
 }
 
-KVCacheStats Model::kv_cache_stats() const {
-    size_t reserved_bytes = 0;
-    for (size_t layer = 0; layer < _k_cache.size(); ++layer) {
-        const auto &key = _k_cache[layer];
-        const auto &value = _v_cache[layer];
-        reserved_bytes += key->numel() * key->elementSize() + value->numel() * value->elementSize();
-    }
-    return {_cache_len, reserved_bytes};
+std::unique_ptr<Request> Model::create_request() {
+    return std::unique_ptr<Request>(new Request(*this));
 }
+
+void Request::check_append(size_t count) const {
+    CHECK_ARGUMENT(count > 0, "infer requires at least one input token");
+    CHECK_ARGUMENT(count <= _model.meta().maxseq - _length, "request exceeds the model context length");
+}
+
+void Request::reset_cache() {
+    std::lock_guard<std::mutex> lock(_model._execution);
+    _length = 0;
+}
+
+KVCacheStats Request::kv_cache_stats() const {
+    std::lock_guard<std::mutex> lock(_model._execution);
+    size_t bytes = 0;
+    for (size_t i = 0; i < _keys.size(); ++i) {
+        bytes += (_keys[i]->numel() + _values[i]->numel()) * _keys[i]->elementSize();
+    }
+    return {_length, bytes};
+}
+
+int64_t Request::infer(const int64_t *ids, size_t count, int top_k, float top_p, float temperature) {
+    std::lock_guard<std::mutex> lock(_model._execution);
+    check_append(count);
+    const int64_t token = _model.infer(*this, ids, count, top_k, top_p, temperature);
+    _length += count;
+    return token;
+}
+
+void Model::reset_cache() { _default_request.reset_cache(); }
+KVCacheStats Model::kv_cache_stats() const { return _default_request.kv_cache_stats(); }
 
 tensor_t Model::activation(TensorBuffer &buffer, const std::vector<size_t> &shape) {
     return buffer.get(shape, _meta.dtype, _device_type, _device_id);
@@ -205,43 +222,8 @@ void Model::ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wg
     }
 }
 
-void Model::update_kv_cache(size_t layer_idx, tensor_t k_new, tensor_t v_new, size_t seqlen, size_t old_len) {
-    // 将新的 K 和 V 追加到 cache
-    // k_new: [seqlen, nkvh, dh]
-    // v_new: [seqlen, nkvh, dh]
-
-    // old_len 必须是"本次 forward 开始前"的 cache 长度。
-    // 注意：_cache_len 是全局序列长度，不应在每一层里自增。
-    ASSERT(old_len == _cache_len, "update_kv_cache: old_len must equal _cache_len");
-    size_t new_len = old_len + seqlen;
-    CHECK_ARGUMENT(new_len <= _meta.maxseq, "update_kv_cache: cache overflow");
-
-    // 复制新计算的 K 和 V 到 cache
-    // 使用运行时 API 的内存拷贝，支持跨设备
-    wginfer::core::context().setDevice(_device_type, _device_id);
-    const WginferRuntimeAPI *api = wginfer::core::context().runtime().api();
-
-    // 使用 tensor 的 numel 和 elementSize 计算正确的字节数
-    size_t k_size = k_new->numel() * k_new->elementSize();
-    size_t v_size = v_new->numel() * v_new->elementSize();
-
-    // 确保 k_new 和 v_new 是连续的
-    ASSERT(k_new->isContiguous() && v_new->isContiguous(),
-           "update_kv_cache: k_new and v_new must be contiguous");
-    ASSERT(_k_cache[layer_idx]->isContiguous() && _v_cache[layer_idx]->isContiguous(),
-           "update_kv_cache: cache tensors must be contiguous");
-
-    // cache/new 都在同一设备上；CPU 用 H2H，其它设备用 D2D。
-    const size_t cache_row_bytes = _meta.nkvh * _meta.dh * k_new->elementSize();
-    const size_t dst_offset_bytes = old_len * cache_row_bytes;
-    const wginferMemcpyKind_t copy_kind =
-        (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2D;
-    api->memcpy_sync(_k_cache[layer_idx]->data() + dst_offset_bytes, k_new->data(), k_size, copy_kind);
-    api->memcpy_sync(_v_cache[layer_idx]->data() + dst_offset_bytes, v_new->data(), v_size, copy_kind);
-}
-
 // transformer block
-void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
+void Model::forward_transformer_block(Request &request, size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
                                       size_t seqlen, size_t total_len, tensor_t pos_ids_q) {
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
@@ -255,8 +237,10 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
     const auto kb = optional_bias(_weights.attn_k_b[layer_idx]);
     const auto vb = optional_bias(_weights.attn_v_b[layer_idx]);
     auto q_rope = activation(_q_rope, {seqlen, _meta.nh, _meta.dh});
-    auto k_rope = activation(_k_rope_new, {seqlen, _meta.nkvh, _meta.dh});
-    auto value = activation(_v_flat, {seqlen, _meta.nkvh, _meta.dh});
+    auto keys = request._keys[layer_idx]->slice(0, 0, total_len);
+    auto values = request._values[layer_idx]->slice(0, 0, total_len);
+    auto k_rope = keys->slice(0, request._length, total_len);
+    auto value = values->slice(0, request._length, total_len);
     auto weights = _device_type == WGINFER_DEVICE_NVIDIA ? Tensor::joinRows({qw, kw, vw}) : nullptr;
     auto bias = weights ? Tensor::joinRows({qb, kb, vb}) : nullptr;
     if (weights && (bias || (!qb && !kb && !vb))) {
@@ -272,17 +256,10 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
         ops::rope(q_rope, q->view(q_rope->shape()), pos_ids_q, _meta.theta);
         ops::rope(k_rope, k->view(k_rope->shape()), pos_ids_q, _meta.theta);
     }
-    const size_t old_len = total_len - seqlen;
-    update_kv_cache(layer_idx, k_rope, value, seqlen, old_len);
-
-    // 2.4 准备完整的 K 和 V（包含 cache）
-    _k_full = _k_cache[layer_idx]->slice(0, 0, total_len);
-    _v_full = _v_cache[layer_idx]->slice(0, 0, total_len);
-
     // 2.5 Self-attention
     auto attn_out = activation(_attn_out, {seqlen, _meta.nh, _meta.dh});
     float scale = 1.0f / std::sqrt(static_cast<float>(_meta.dh));
-    ops::self_attention(attn_out, q_rope, _k_full, _v_full, scale);
+    ops::self_attention(attn_out, q_rope, keys, values, scale);
 
     // 2.6 Attention output projection
     // attn_out: [seqlen, nh, dh] -> [seqlen, nh * dh]
@@ -325,11 +302,14 @@ tensor_t Model::acquire_step_ids(size_t seqlen) {
 
 // 送入一批 token_ids, 输出每个位置对整个词表的logits
 tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
+    std::lock_guard<std::mutex> lock(_execution);
+    _default_request.check_append(seqlen);
+    CHECK_ARGUMENT(total_len == _default_request._length + seqlen, "forward total_len must include the cached prefix");
     auto position_ids = acquire_step_ids(seqlen);
-    return forward_with_output_rows(input_ids, position_ids, seqlen, total_len, seqlen);
+    return forward_with_output_rows(_default_request, input_ids, position_ids, seqlen, total_len, seqlen);
 }
 
-tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, const tensor_t &position_ids,
+tensor_t Model::forward_with_output_rows(Request &request, const tensor_t &input_ids, const tensor_t &position_ids,
                                          size_t seqlen, size_t total_len, size_t output_rows) {
     // 1. Embedding
     auto x = activation(_x, {seqlen, _meta.hs});
@@ -356,7 +336,7 @@ tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, const tensor
 
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
-        forward_transformer_block(i, x, x_norm, seqlen, total_len, position_ids);
+        forward_transformer_block(request, i, x, x_norm, seqlen, total_len, position_ids);
     }
 
     // The output norm and vocabulary projection operate independently on each row.
@@ -379,20 +359,21 @@ int64_t Model::infer(
     int top_k,
     float top_p,
     float temperature) {
-    CHECK_ARGUMENT(ntoken > 0, "infer requires at least one input token");
+    return _default_request.infer(token_ids, ntoken, top_k, top_p, temperature);
+}
+
+int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, int top_k,
+                     float top_p, float temperature) {
     auto step_ids = acquire_step_ids(ntoken);
     step_ids->load(token_ids);
 
     // 确定序列长度
     size_t seqlen = ntoken;
-    size_t total_len = _cache_len + seqlen;
+    size_t total_len = request._length + seqlen;
 
     // 前向传播
     // Embedding consumes the token IDs on the default stream before the position upload.
-    tensor_t logits = forward_with_output_rows(step_ids, step_ids, seqlen, total_len, 1);
-
-    // 本轮 forward 已把每层 K/V 写入 cache 的 [_cache_len, total_len) 区间
-    _cache_len = total_len;
+    tensor_t logits = forward_with_output_rows(request, step_ids, step_ids, seqlen, total_len, 1);
 
     // 获取最后一个 token 的 logits
     tensor_t last_logits = logits->view({_meta.voc});

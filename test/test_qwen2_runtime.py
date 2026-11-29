@@ -101,6 +101,36 @@ def check_optional_qkv_biases(reference, device):
     assert model.infer(tokens[-1:]) == expected[-1].item()
 
 
+@torch.inference_mode()
+def check_request_isolation(reference, engine):
+    model = engine.model
+    a, b = engine.create_request(), model.create_request()
+    first, second = [9, 4, 6, 12], [13, 21, 8]
+    def expected(tokens):
+        return int(reference(torch.tensor([tokens]), use_cache=False).logits[0, -1].argmax())
+    assert a.infer(first) == expected(first)
+    assert b.infer(second) == expected(second)
+    with TestCase().assertRaisesRegex(ValueError, "context length"):
+        b.infer([1] * engine.meta.maxseq)
+    assert b.kv_cache_stats()["cached_tokens"] == len(second)
+    assert a.infer([15]) == expected(first + [15])
+    a.reset_cache()
+    assert a.kv_cache_stats()["cached_tokens"] == 0
+    assert a.infer([31]) == expected([31])
+    assert b.infer([7, 11]) == expected(second + [7, 11])
+    del a
+    assert b.infer([12]) == expected(second + [7, 11, 12])
+
+    def greedy(prompt):
+        return engine.generate(prompt, max_new_tokens=4, top_k=1, top_p=1, temperature=1)[len(prompt):]
+    gold_a, gold_b = greedy(first), greedy(second)
+    left = engine.generate_stream(first, max_new_tokens=4)
+    right = engine.generate_stream(second, max_new_tokens=4)
+    assert next(left) == gold_a[0] and next(right) == gold_b[0]
+    left.close()
+    assert list(right) == gold_b[1:]
+
+
 def benchmark_generation(engine, device):
     api = RuntimeAPI(device)
     warmup, repeats, decode_steps = 2, 10, 8
@@ -136,6 +166,7 @@ def test_qwen2_cache():
     with tempfile.TemporaryDirectory() as directory:
         reference, engine = build_models(directory, DeviceType.CPU)
         check_cache_and_generation(reference, engine)
+        check_request_isolation(reference, engine)
         check_optional_qkv_biases(reference, DeviceType.CPU)
 
 
@@ -148,6 +179,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         reference, engine = build_models(directory, device)
         output = check_cache_and_generation(reference, engine)
+        check_request_isolation(reference, engine)
         check_optional_qkv_biases(reference, device)
         print(f"Qwen2 cache and greedy generation passed on {args.device}, output={output}")
         if args.benchmark:

@@ -92,6 +92,13 @@ void assign_layer_weight(
     throw std::invalid_argument("Unknown per-layer Qwen2 weight: " + name);
 }
 
+py::dict cache_stats(const qwen2::KVCacheStats &stats) {
+    py::dict result;
+    result["cached_tokens"] = stats.cached_tokens;
+    result["reserved_bytes"] = stats.reserved_bytes;
+    return result;
+}
+
 class PyQwen2Model {
 public:
     PyQwen2Model(const qwen2::ModelMeta &meta, wginferDeviceType_t device, int device_id)
@@ -107,12 +114,10 @@ public:
     }
 
     py::dict kv_cache_stats() const {
-        auto stats = model_->kv_cache_stats();
-        py::dict result;
-        result["cached_tokens"] = stats.cached_tokens;
-        result["reserved_bytes"] = stats.reserved_bytes;
-        return result;
+        return cache_stats(model_->kv_cache_stats());
     }
+
+    std::unique_ptr<qwen2::Request> create_request() { return model_->create_request(); }
 
     void set_weight(const std::string &name, const std::shared_ptr<PyTensor> &tensor) {
         assign_global_weight(model_->weights(), name, tensor->tensor());
@@ -161,6 +166,14 @@ void bind_qwen2(py::module_ &m) {
         .def_readwrite("theta", &qwen2::ModelMeta::theta)
         .def_readwrite("end_token", &qwen2::ModelMeta::end_token);
 
+    py::class_<qwen2::Request>(m, "Qwen2Request")
+        .def("infer", [](qwen2::Request &request, const std::vector<int64_t> &tokens, int top_k,
+                         float top_p, float temperature) {
+            return request.infer(tokens.data(), tokens.size(), top_k, top_p, temperature);
+        }, py::arg("token_ids"), py::arg("top_k") = 1, py::arg("top_p") = 1.f, py::arg("temperature") = 1.f)
+        .def("reset_cache", &qwen2::Request::reset_cache)
+        .def("kv_cache_stats", [](const qwen2::Request &request) { return cache_stats(request.kv_cache_stats()); });
+
     py::class_<PyQwen2Model>(m, "Qwen2Model")
         .def(
             py::init<const qwen2::ModelMeta &, wginferDeviceType_t, int>(),
@@ -168,6 +181,7 @@ void bind_qwen2(py::module_ &m) {
             py::arg("device"),
             py::arg("device_id") = 0)
         .def("meta", &PyQwen2Model::meta, py::return_value_policy::reference_internal)
+        .def("create_request", &PyQwen2Model::create_request, py::keep_alive<0, 1>())
         .def("reset_cache", &PyQwen2Model::reset_cache)
         .def("kv_cache_stats", &PyQwen2Model::kv_cache_stats)
         .def("set_weight", &PyQwen2Model::set_weight, py::arg("name"), py::arg("tensor"))

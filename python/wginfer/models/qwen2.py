@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Sequence
 
@@ -42,6 +43,7 @@ class Qwen2:
     def __init__(self, model_path, device: DeviceType = DeviceType.CPU):
         model_path = Path(model_path)
         self._device = device
+        self._generating = False
 
         config = load_model_config(model_path)
         config_view = resolve_model_config(config)
@@ -222,6 +224,21 @@ class Qwen2:
 
         print(f"[wginfer] Done. loaded={loaded}, skipped={skipped}")
 
+    def create_request(self):
+        return self.model.create_request()
+
+    @contextmanager
+    def _generation_request(self):
+        if self._generating:
+            yield self.create_request()
+            return
+        self._generating = True
+        try:
+            self.model.reset_cache()
+            yield self.model
+        finally:
+            self._generating = False
+
     def generate(
         self,
         inputs: Sequence[int],
@@ -230,26 +247,7 @@ class Qwen2:
         top_p: float = 0.8,
         temperature: float = 0.8,
     ):
-        self.model.reset_cache()
-
-        output_tokens = list(inputs)
-        if len(inputs) == 0:
-            return output_tokens
-
-        if max_new_tokens is None:
-            max_new_tokens = 128
-        max_new_tokens = max(int(max_new_tokens), 1)
-
-        next_token = self._infer_next(inputs, top_k, top_p, temperature)
-        output_tokens.append(next_token)
-
-        for _ in range(max_new_tokens - 1):
-            if next_token == self.meta.end_token:
-                break
-            next_token = self._infer_next([next_token], top_k, top_p, temperature)
-            output_tokens.append(next_token)
-
-        return output_tokens
+        return list(inputs) + list(self.generate_stream(inputs, max_new_tokens, top_k, top_p, temperature))
 
     def generate_stream(
         self,
@@ -259,34 +257,14 @@ class Qwen2:
         top_p: float = 1.0,
         temperature: float = 1.0,
     ):
-        self.model.reset_cache()
-        if len(inputs) == 0:
-            return
-
-        if max_new_tokens is None:
-            max_new_tokens = 128
-        max_new_tokens = max(int(max_new_tokens), 1)
-
-        next_token = self._infer_next(inputs, top_k, top_p, temperature)
-        yield next_token
-        for _ in range(max_new_tokens - 1):
-            if next_token == self.meta.end_token:
-                break
-            next_token = self._infer_next([next_token], top_k, top_p, temperature)
-            yield next_token
-
-    def _infer_next(
-        self,
-        tokens: Sequence[int],
-        top_k: int,
-        top_p: float,
-        temperature: float,
-    ) -> int:
-        return int(
-            self.model.infer(
-                list(tokens),
-                int(top_k),
-                float(top_p),
-                float(temperature),
-            )
-        )
+        with self._generation_request() as request:
+            if len(inputs) == 0:
+                return
+            limit = 128 if max_new_tokens is None else max(int(max_new_tokens), 1)
+            tokens = list(inputs)
+            for _ in range(limit):
+                token = request.infer(tokens, int(top_k), float(top_p), float(temperature))
+                yield token
+                if token == self.meta.end_token:
+                    break
+                tokens = [token]
