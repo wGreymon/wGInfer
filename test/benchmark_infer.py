@@ -60,12 +60,11 @@ def resolve_model_path(model_path):
 def load_hf_model(model_path, device_name):
     model_path = resolve_model_path(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    kwargs = {"device_map": torch_device(device_name), "trust_remote_code": True}
     try:
-        model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16, **kwargs)
+        model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16, trust_remote_code=True)
     except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, **kwargs)
-    return tokenizer, model
+        model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, trust_remote_code=True)
+    return tokenizer, model.to(torch_device(device_name)).eval()
 
 
 def load_wginfer_model(model_path, device_name, model_type):
