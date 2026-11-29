@@ -4,6 +4,7 @@ import argparse
 import statistics
 import tempfile
 import time
+from unittest import TestCase
 
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
@@ -68,6 +69,16 @@ def check_cache_and_generation(reference, engine):
     options = dict(max_new_tokens=8, top_k=1, top_p=1.0, temperature=1.0)
     assert engine.generate(prompt, **options) == prompt + expected
     assert list(engine.generate_stream(prompt, **options)) == expected
+
+    # Sampling also consumes just the final row of a multi-token prefill.
+    prompt = prompt_tokens(8)
+    candidates = reference(torch.tensor([prompt]), use_cache=False).logits[0, -1].topk(2).indices.tolist()
+    engine.model.reset_cache()
+    assert engine.model.infer(prompt, top_k=2, top_p=1.0, temperature=0.8) in candidates
+    cached = engine.model.kv_cache_stats()
+    with TestCase().assertRaisesRegex(ValueError, "at least one input token"):
+        engine.model.infer([])
+    assert engine.model.kv_cache_stats() == cached
     return expected
 
 

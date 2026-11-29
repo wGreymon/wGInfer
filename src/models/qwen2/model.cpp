@@ -334,6 +334,10 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
 
 // 送入一批 token_ids, 输出每个位置对整个词表的logits
 tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
+    return forward_with_output_rows(input_ids, seqlen, total_len, seqlen);
+}
+
+tensor_t Model::forward_with_output_rows(const tensor_t &input_ids, size_t seqlen, size_t total_len, size_t output_rows) {
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
 
@@ -359,19 +363,21 @@ tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
     if (!_norm_workspace) {
         _norm_workspace = std::make_shared<core::StorageWorkspace>(core::context().runtime());
     }
-    const auto x_norm = Tensor::fromWorkspace(*_norm_workspace, _x->shape(), _x->dtype());
+    auto x_norm = Tensor::fromWorkspace(*_norm_workspace, _x->shape(), _x->dtype());
 
     // 3. Transformer layers
     for (size_t i = 0; i < _meta.nlayer; ++i) {
         forward_transformer_block(i, _x, x_norm, seqlen, total_len, _pos_ids_q);
     }
 
-    // 4. Output norm
-    ops::rms_norm(x_norm, _x, _weights.out_norm_w, _meta.epsilon);
-
-    // 5. Output projection (logits)，_logits: [seqlen, voc]
-    ensure_tensor(_logits, {seqlen, _meta.voc}, _meta.dtype);
-    // out_embed 应该是 [voc, hs]，linear 计算 Y = X W^T，所以 Y = [seqlen, voc]
+    // The output norm and vocabulary projection operate independently on each row.
+    auto hidden = _x;
+    if (output_rows < seqlen) {
+        hidden = hidden->slice(0, seqlen - output_rows, seqlen);
+        x_norm = x_norm->slice(0, 0, output_rows);
+    }
+    ops::rms_norm(x_norm, hidden, _weights.out_norm_w, _meta.epsilon);
+    ensure_tensor(_logits, {output_rows, _meta.voc}, _meta.dtype);
     ops::linear(_logits, x_norm, _weights.out_embed, nullptr);
 
     return _logits;
@@ -384,6 +390,7 @@ int64_t Model::infer(
     int top_k,
     float top_p,
     float temperature) {
+    CHECK_ARGUMENT(ntoken > 0, "infer requires at least one input token");
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
 
@@ -396,14 +403,13 @@ int64_t Model::infer(
     size_t total_len = _cache_len + seqlen;
 
     // 前向传播
-    tensor_t logits = forward(_input_ids_buf, seqlen, total_len);
+    tensor_t logits = forward_with_output_rows(_input_ids_buf, seqlen, total_len, 1);
 
     // 本轮 forward 已把每层 K/V 写入 cache 的 [_cache_len, total_len) 区间
     _cache_len = total_len;
 
     // 获取最后一个 token 的 logits
-    tensor_t last_logits = logits->slice(0, seqlen - 1, seqlen);
-    last_logits = last_logits->view({_meta.voc});
+    tensor_t last_logits = logits->view({_meta.voc});
 
     const bool greedy = (top_k == 1) && (top_p >= 1.0f) && (std::abs(temperature - 1.0f) < 1e-6f);
     if (greedy) {
