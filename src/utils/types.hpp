@@ -1,5 +1,6 @@
 #include "wginfer.h"
 
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -97,6 +98,13 @@ fp16_t _f32_to_f16(float val);
 float _bf16_to_f32(bf16_t val);
 bf16_t _f32_to_bf16(float val);
 
+inline float bf16_to_f32(bf16_t val) {
+    const uint32_t bits = static_cast<uint32_t>(val._v) << 16;
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 template <typename TypeTo, typename TypeFrom>
 TypeTo cast(TypeFrom val) {
     if constexpr (std::is_same<TypeTo, TypeFrom>::value) {
@@ -113,10 +121,8 @@ TypeTo cast(TypeFrom val) {
         return _f32_to_bf16(val);
     } else if constexpr (std::is_same<TypeTo, bf16_t>::value && !std::is_same<TypeFrom, float>::value) {
         return _f32_to_bf16(static_cast<float>(val));
-    } else if constexpr (std::is_same<TypeFrom, bf16_t>::value && std::is_same<TypeTo, float>::value) {
-        return _bf16_to_f32(val);
-    } else if constexpr (std::is_same<TypeFrom, bf16_t>::value && !std::is_same<TypeTo, float>::value) {
-        return static_cast<TypeTo>(_bf16_to_f32(val));
+    } else if constexpr (std::is_same<TypeFrom, bf16_t>::value) {
+        return static_cast<TypeTo>(bf16_to_f32(val));
     } else {
         return static_cast<TypeTo>(val);
     }

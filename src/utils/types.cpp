@@ -68,12 +68,9 @@ fp16_t _f32_to_f16(float val) {
     return fp16_t{static_cast<uint16_t>(sign | (encoded_exponent + rounded))};
 }
 
+// Older binaries call this symbol directly.
 float _bf16_to_f32(bf16_t val) {
-    uint32_t bits32 = static_cast<uint32_t>(val._v) << 16;
-
-    float out;
-    std::memcpy(&out, &bits32, sizeof(out));
-    return out;
+    return bf16_to_f32(val);
 }
 
 bf16_t _f32_to_bf16(float val) {

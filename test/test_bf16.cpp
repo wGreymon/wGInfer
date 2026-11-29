@@ -4,6 +4,17 @@
 #include <cstdlib>
 #include <cstring>
 
+static void checkDecoding(unsigned bits, uint32_t expected) {
+    const auto input = wginfer::bf16_t{static_cast<uint16_t>(bits)};
+    const float decoded = wginfer::utils::cast<float>(input);
+    uint32_t actual;
+    std::memcpy(&actual, &decoded, sizeof(actual));
+    if (actual != expected) {
+        std::fprintf(stderr, "%04x decoded as %08x, expected %08x\n", bits, actual, expected);
+        std::exit(EXIT_FAILURE);
+    }
+}
+
 static void checkEncoding(uint32_t bits, unsigned expected) {
     float value;
     std::memcpy(&value, &bits, sizeof(value));
@@ -19,6 +30,7 @@ int main() {
         for (unsigned magnitude = 0; magnitude <= 0x7fff; ++magnitude) {
             const unsigned upper = sign | magnitude;
             const uint32_t base = uint32_t(upper) << 16;
+            checkDecoding(upper, base);
             if (magnitude < 0x7f80) {
                 checkEncoding(base, upper);
                 checkEncoding(base | 0x7fff, upper);
