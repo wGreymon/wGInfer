@@ -80,6 +80,10 @@ bf16_t _f32_to_bf16(float val) {
     uint32_t bits32;
     std::memcpy(&bits32, &val, sizeof(bits32));
 
+    if ((bits32 & 0x7fffffff) > 0x7f800000) {
+        // Keep the sign and available payload bits, including when the payload was all low bits.
+        return bf16_t{static_cast<uint16_t>((bits32 >> 16) | 0x40)};
+    }
     const uint32_t rounding_bias = 0x00007FFF + // 0111 1111 1111 1111
                                    ((bits32 >> 16) & 1);
 
