@@ -1,8 +1,8 @@
 import argparse
-import io
 import json
 import logging
 import os
+import random
 import statistics
 import subprocess
 import sys
@@ -18,25 +18,12 @@ from wginfer.core import RuntimeAPI
 from wginfer.models._config import load_model_config, resolve_model_config
 from wginfer.models.registry import infer_model_type
 
-from test_utils import torch_device, wginfer_device
-
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+if __package__:
+    from .test_utils import torch_device, wginfer_device
+else:
+    from test_utils import torch_device, wginfer_device
 
 RESULT_JSON_PREFIX = "__RESULT_JSON__="
-
-PROMPTS = {
-    "short": "Who are you?",
-    "medium": (
-        "Explain the role of KV cache in transformer decoding, and give a short "
-        "step-by-step example with one prompt token and two generated tokens."
-    ),
-    "long": (
-        "I am building a tiny LLM inference system from scratch. Please provide a "
-        "concise engineering checklist that covers model loading, tensor layout, "
-        "runtime abstraction, memory reuse, operator profiling, and end-to-end "
-        "benchmarking. Keep the answer practical and implementation-oriented."
-    ),
-}
 
 logging.getLogger("transformers.dynamic_module_utils").setLevel(logging.ERROR)
 
@@ -45,8 +32,14 @@ def is_gpu_device(device_name):
     return device_name in {"nvidia", "metax"}
 
 
-def parse_csv(text, caster=str):
-    return [caster(x.strip()) for x in text.split(",") if x.strip()]
+def output_lengths(text):
+    try:
+        lengths = [int(item) for item in text.split(",") if item.strip()]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated positive output lengths") from exc
+    if not lengths or min(lengths) < 1:
+        raise argparse.ArgumentTypeError("output lengths must be positive")
+    return lengths
 
 
 def resolve_model_path(model_path):
@@ -59,24 +52,11 @@ def resolve_model_path(model_path):
 
 
 def load_hf_model(model_path, device_name):
-    model_path = resolve_model_path(model_path)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     try:
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16, trust_remote_code=True)
     except TypeError:
         model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.bfloat16, trust_remote_code=True)
-    return tokenizer, model.to(torch_device(device_name)).eval()
-
-
-def load_wginfer_model(model_path, device_name):
-    config = resolve_model_config(load_model_config(model_path))
-    return wginfer.models.create_model(infer_model_type(config), model_path, wginfer_device(device_name))
-
-
-def load_tokenizer_only(model_path):
-    model_path = resolve_model_path(model_path)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    return tokenizer, model_path
+    return model.to(torch_device(device_name)).eval()
 
 
 def sync_torch(device_name):
@@ -88,49 +68,17 @@ def sync_wginfer(device_name):
     RuntimeAPI(wginfer_device(device_name)).device_synchronize()
 
 
-def build_input_ids(tokenizer, prompt, input_tokens=None):
-    text = tokenizer.apply_chat_template(
-        conversation=[{"role": "user", "content": prompt}],
-        add_generation_prompt=True,
-        tokenize=False,
-    )
-    if input_tokens is None:
-        return tokenizer.encode(text)
-
-    # Keep the chat template and generation marker, sizing only the user content.
-    prefix, suffix = text.split(prompt, 1)
-    prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
-    suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
-    template_tokens = len(prefix_ids) + len(suffix_ids)
-    if input_tokens < template_tokens:
-        raise ValueError(f"--isl must be at least {template_tokens} for this chat template")
-    content = tokenizer.encode(prompt + "\n", add_special_tokens=False)
-    copies, tail = divmod(input_tokens - template_tokens, len(content))
-    return prefix_ids + content * copies + content[:tail] + suffix_ids
-
-
-def build_cases(tokenizer, prompt_names, max_new_tokens_list, input_tokens=None):
-    prompts = {name: build_input_ids(tokenizer, PROMPTS[name], input_tokens) for name in prompt_names}
-    return [
-        {
-            "prompt_name": prompt_name,
-            "max_new_tokens": max_new_tokens,
-            "input_ids": prompts[prompt_name],
-        }
-        for prompt_name in prompt_names
-        for max_new_tokens in max_new_tokens_list
-    ]
-
-
-def build_case_order(prompt_names, max_new_tokens_list):
-    return [
-        {
-            "prompt_name": prompt_name,
-            "max_new_tokens": max_new_tokens,
-        }
-        for prompt_name in prompt_names
-        for max_new_tokens in max_new_tokens_list
-    ]
+def random_inputs(tokenizer, vocab_size, isl, warmup, repeat, seed):
+    special_ids = set(tokenizer.all_special_ids)
+    special_ids.update(i for i, token in tokenizer.added_tokens_decoder.items() if token.special)
+    vocabulary = sorted({i for i in tokenizer.get_vocab().values() if 0 <= i < vocab_size and i not in special_ids})
+    if not vocabulary:
+        raise ValueError("random dataset needs at least one non-special token in the model vocabulary")
+    rng = random.Random(seed)
+    # Draw measured requests first so changing the warmup count preserves the measured inputs.
+    measured = [rng.choices(vocabulary, k=isl) for _ in range(repeat)]
+    warmups = [rng.choices(vocabulary, k=isl) for _ in range(warmup)]
+    return warmups + measured
 
 
 def run_torch_case(tokenizer, model, input_ids, max_new_tokens, top_k, top_p, temperature, device_name,
@@ -172,26 +120,25 @@ def run_wginfer_case(model, input_ids, max_new_tokens, top_k, top_p, temperature
     return time.perf_counter() - start, len(out_tokens) - len(input_ids)
 
 
-def benchmark_backend(backend, tokenizer, model, cases, warmup, repeat, top_k, top_p, temperature, device_name,
-                      ignore_eos=False):
-    run_case = partial(run_torch_case, tokenizer, model) if backend == "torch" else partial(run_wginfer_case, model)
+def benchmark_backend(args, tokenizer, model, prompts):
+    run_case = partial(run_torch_case, tokenizer, model) if args.backend_only == "torch" else partial(run_wginfer_case, model)
     rows = {}
-    for case in cases:
+    for osl in args.osl:
         latencies = []
         generated = []
-        for trial in range(warmup + repeat):
+        for trial, input_ids in enumerate(prompts):
             elapsed, new_tokens = run_case(
-                case["input_ids"], case["max_new_tokens"], top_k, top_p, temperature, device_name, ignore_eos
+                input_ids, osl, args.top_k, args.top_p, args.temperature, args.device, args.ignore_eos
             )
-            if ignore_eos and new_tokens != case["max_new_tokens"]:
-                raise RuntimeError(f"{backend} returned {new_tokens} tokens, expected {case['max_new_tokens']}")
-            if trial >= warmup:
+            if args.ignore_eos and new_tokens != osl:
+                raise RuntimeError(f"{args.backend_only} returned {new_tokens} tokens, expected {osl}")
+            if trial >= args.warmup:
                 latencies.append(elapsed)
                 generated.append(new_tokens)
 
         mean_s = statistics.mean(latencies)
-        rows[(case["prompt_name"], case["max_new_tokens"])] = {
-            "input_tokens": len(case["input_ids"]),
+        rows[(args.dataset, osl)] = {
+            "input_tokens": args.isl,
             "mean_ms": mean_s * 1000.0,
             "mean_new_tokens": statistics.mean(generated),
             "tokens_per_sec": statistics.mean(generated) / mean_s if mean_s > 0 else 0.0,
@@ -257,27 +204,15 @@ def parse_rows_from_json(rows):
     return parsed
 
 
-def run_backend_only(args):
-    prompt_names = parse_csv(args.prompts)
-    max_new_tokens_list = parse_csv(args.osl, int)
-
-    for name in prompt_names:
-        if name not in PROMPTS:
-            raise ValueError(f"Unknown prompt preset: {name}. Valid keys: {list(PROMPTS.keys())}")
-
+def run_backend_only(args, model_path):
+    config = resolve_model_config(load_model_config(model_path))
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    prompts = random_inputs(tokenizer, config.text_config["vocab_size"], args.isl, args.warmup, args.repeat, args.seed)
     if args.backend_only == "torch":
-        tokenizer, model = load_hf_model(args.model, args.device)
-    elif args.backend_only == "wginfer":
-        tokenizer, model_path = load_tokenizer_only(args.model)
-        model = load_wginfer_model(model_path, args.device)
+        model = load_hf_model(model_path, args.device)
     else:
-        raise ValueError(f"Unknown backend_only value: {args.backend_only}")
-
-    cases = build_cases(tokenizer, prompt_names, max_new_tokens_list, args.isl)
-    rows = benchmark_backend(
-        args.backend_only, tokenizer, model, cases, args.warmup, args.repeat,
-        args.top_k, args.top_p, args.temperature, args.device, args.ignore_eos,
-    )
+        model = wginfer.models.create_model(infer_model_type(config), model_path, wginfer_device(args.device))
+    rows = benchmark_backend(args, tokenizer, model, prompts)
     print(RESULT_JSON_PREFIX + json.dumps(build_result_payload(normalize_rows_for_json(rows)), ensure_ascii=False))
 
 
@@ -289,10 +224,14 @@ def run_backend_subprocess(args, backend, model_path):
         backend,
         "--device",
         args.device,
-        "--prompts",
-        args.prompts,
+        "--dataset",
+        args.dataset,
+        "--seed",
+        str(args.seed),
+        "--isl",
+        str(args.isl),
         "--osl",
-        args.osl,
+        ",".join(map(str, args.osl)),
         "--warmup",
         str(args.warmup),
         "--repeat",
@@ -306,8 +245,6 @@ def run_backend_subprocess(args, backend, model_path):
         "--model",
         str(model_path),
     ]
-    if args.isl is not None:
-        cmd.extend(["--isl", str(args.isl)])
     if args.ignore_eos:
         cmd.append("--ignore-eos")
 
@@ -334,10 +271,10 @@ def main():
     parser = argparse.ArgumentParser(description="Benchmark Torch vs wGInfer inference throughput.")
     parser.add_argument("--model", required=True, type=str)
     parser.add_argument("--device", default="nvidia", choices=["cpu", "nvidia", "metax"], type=str)
-    parser.add_argument("--prompts", default="short,medium,long", type=str)
-    parser.add_argument("--isl", "--input-tokens", type=int,
-                        help="Input sequence length in tokens, including the chat template")
-    parser.add_argument("--osl", "--max-new-tokens", default="32,64,128",
+    parser.add_argument("--dataset", choices=["random"], default="random", help="Generate random token IDs locally")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for generating identical inputs across backends")
+    parser.add_argument("--isl", "--input-tokens", type=int, default=1024, help="Exact input length in tokens (default 1024)")
+    parser.add_argument("--osl", "--max-new-tokens", type=output_lengths, default="32,64,128",
                         help="Output sequence lengths in tokens (comma-separated budgets, exact with --ignore-eos)")
     parser.add_argument("--ignore-eos", action="store_true", help="Generate the full output budget on both backends")
     parser.add_argument("--warmup", default=2, type=int)
@@ -347,20 +284,17 @@ def main():
     parser.add_argument("--temperature", default=1.0, type=float)
     parser.add_argument("--backend-only", choices=["torch", "wginfer"], default=None)
     args = parser.parse_args()
-    if args.isl is not None and args.isl < 1:
+    if args.isl < 1:
         parser.error("--isl must be positive")
-
-    if args.backend_only is not None:
-        run_backend_only(args)
-        return
+    if args.repeat < 1 or args.warmup < 0:
+        parser.error("--repeat must be positive and --warmup must be nonnegative")
 
     model_path = resolve_model_path(args.model)
-    prompt_names = parse_csv(args.prompts)
-    max_new_tokens_list = parse_csv(args.osl, int)
-    for name in prompt_names:
-        if name not in PROMPTS:
-            raise ValueError(f"Unknown prompt preset: {name}. Valid keys: {list(PROMPTS.keys())}")
-    cases = build_case_order(prompt_names, max_new_tokens_list)
+    if args.backend_only is not None:
+        run_backend_only(args, model_path)
+        return
+
+    cases = [{"prompt_name": args.dataset, "max_new_tokens": osl} for osl in args.osl]
 
     torch_rows = run_backend_subprocess(args, "torch", model_path)
     wginfer_rows = run_backend_subprocess(args, "wginfer", model_path)
