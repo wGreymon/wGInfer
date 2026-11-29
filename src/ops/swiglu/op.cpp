@@ -1,9 +1,8 @@
 #include "op.hpp"
+#include "../elementwise.hpp"
 
 #include "../../core/wginfer_core.hpp"
 #include "../../utils.hpp"
-
-#include <cstdint>
 
 #include "cpu/swiglu_cpu.hpp"
 #ifdef ENABLE_NVIDIA_API
@@ -30,14 +29,7 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
         return;
     }
 
-    const size_t bytes = numel * out->elementSize();
-    const auto dst = reinterpret_cast<std::uintptr_t>(out->data());
-    const auto can_write = [dst, bytes](const Tensor &input) {
-        const auto src = reinterpret_cast<std::uintptr_t>(input.data());
-        const auto distance = src < dst ? dst - src : src - dst;
-        return distance == 0 || distance >= bytes;
-    };
-    CHECK_ARGUMENT(can_write(*gate) && can_write(*up), "SwiGLU output partially overlaps an input");
+    CHECK_ARGUMENT(!detail::hasPartialOutputOverlap(*out, *gate, *up), "SwiGLU output partially overlaps an input");
 
     wginfer::core::context().setDevice(out->deviceType(), out->deviceId());
     switch(out->deviceType()) {

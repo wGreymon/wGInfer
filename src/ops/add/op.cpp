@@ -1,4 +1,5 @@
 #include "op.hpp"
+#include "../elementwise.hpp"
 
 #include "../../core/wginfer_core.hpp"
 #include "../../utils.hpp"
@@ -23,6 +24,7 @@ void add(const tensor_t &c, const tensor_t &a, const tensor_t &b, wginferStream_
     CHECK_SAME_SHAPE(c->shape(), a->shape(), b->shape());
     CHECK_SAME_DTYPE(c->dtype(), a->dtype(), b->dtype());
     ASSERT(c->isContiguous() && a->isContiguous() && b->isContiguous(), "Add: all tensors must be contiguous.");
+    CHECK_ARGUMENT(!detail::hasPartialOutputOverlap(*c, *a, *b), "Add output partially overlaps an input");
 
     // always support cpu calculation
     if (c->deviceType() == WGINFER_DEVICE_CPU) {

@@ -1,5 +1,6 @@
 import sys
 import os
+from unittest import TestCase
 
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
@@ -84,6 +85,35 @@ def test_add_slices(device_name, dtype_name):
     check_slice(5, a_start=5, inplace=True)
 
 
+def test_add_overlapping_views(device_name, dtype_name):
+    device = wginfer_device(device_name)
+    dtype = wginfer_dtype(dtype_name)
+    host = torch.arange(-12, 13).to(torch_dtype(dtype_name))
+    expected = host.to(torch_baseline_device(device_name))
+    parent = Tensor(host.shape, dtype=dtype, device=device)
+    separate = Tensor((8,), dtype=dtype, device=device)
+
+    def view(start):
+        return parent.slice(0, start, start + 8)
+
+    # Write to the second input, all three equal, adjacent slices, overlapping read-only inputs.
+    for dst, a, b in ((9, 1, 9), (1, 1, 1), (17, 1, 9), (17, 1, 5)):
+        parent.load(host.data_ptr())
+        values = expected[a:a + 8] + expected[b:b + 8]
+        Ops.add(separate, view(a), view(b))
+        assert check_equal(separate, values, strict=True)
+        Ops.add(view(dst), view(a), view(b))
+        after = expected.clone()
+        after[dst:dst + 8] = values
+        assert check_equal(parent, after, strict=True)
+
+    parent.load(host.data_ptr())
+    for dst, a, b in ((2, 1, 17), (1, 17, 2), (9, 9, 10), (9, 8, 9)):
+        with TestCase().assertRaisesRegex(ValueError, "partially overlaps"):
+            Ops.add(view(dst), view(a), view(b))
+        assert check_equal(parent, expected, strict=True)
+
+
 def test_add_on_stream(device_name, dtype_name):
     device = wginfer_device(device_name)
     api = RuntimeAPI(device)
@@ -109,11 +139,12 @@ def test_add_on_stream(device_name, dtype_name):
             api.memcpy_async(x.data_ptr(), a.data_ptr(), size, MemcpyKind.H2D, handle)
             api.memcpy_async(y.data_ptr(), b.data_ptr(), size, MemcpyKind.H2D, handle)
             Ops.add(out, x, y, stream=handle)
-            api.memcpy_async(result.data_ptr(), out.data_ptr(), size, MemcpyKind.D2H, handle)
+            Ops.add(y, out, y, stream=handle)
+            api.memcpy_async(result.data_ptr(), y.data_ptr(), size, MemcpyKind.D2H, handle)
             done.record(stream)
             api.stream_synchronize(handle)
             assert done.query()
-            torch.testing.assert_close(result, a + b, rtol=0, atol=0)
+            torch.testing.assert_close(result, (a + b) + b, rtol=0, atol=0)
         finally:
             stream.synchronize()
 
@@ -145,6 +176,7 @@ if __name__ == "__main__":
             test_op_add(shape, dtype_name, atol, rtol, args.device, args.profile)
     for dtype_name, _, _ in testDtypePrec:
         test_add_slices(args.device, dtype_name)
+        test_add_overlapping_views(args.device, dtype_name)
         if args.device != "cpu":
             test_add_on_stream(args.device, dtype_name)
 
