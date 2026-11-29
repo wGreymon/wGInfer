@@ -206,7 +206,8 @@ void bind_ops(py::module_ &m) {
             py::arg("k"),
             py::arg("v"),
             py::arg("scale"))
-        .def_static("swiglu", &PyOps::swiglu, py::arg("out"), py::arg("gate"), py::arg("up"));
+        .def_static("swiglu", &PyOps::swiglu, py::arg("out"), py::arg("gate"), py::arg("up"),
+                    "Write silu(gate) * up to out. For each input, out must cover the same bytes or be disjoint.");
 }
 
 } // namespace
