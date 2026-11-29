@@ -83,11 +83,52 @@ def check_linear(device):
     assert torch.equal(read_contiguous(out, torch.float32), expected @ weights.T)
 
 
+def check_cuda_streams():
+    device = DeviceType.NVIDIA
+    api = RuntimeAPI(device)
+    producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    host = torch.arange(33 * 65, dtype=torch.int32, pin_memory=True).view(33, 65)
+    other = torch.full_like(host, -17, pin_memory=True)
+    results = [torch.empty_like(host, pin_memory=True) for _ in range(2)]
+    inp = Tensor(host.shape, dtype=DataType.I32, device=device)
+    inp.load(other.data_ptr())
+    workspace = StorageWorkspace(host.nbytes, device)
+    a, b = producer.cuda_stream, consumer.cuda_stream
+    # Warm the kernel before delaying production, so an accidental default-stream launch races.
+    inp.permute(1, 0).contiguous()
+    api.stream_synchronize(0)
+    try:
+        stage = workspace.acquire_tensor((65, 33), DataType.I32, a)
+        address = stage.data_ptr()
+        with torch.cuda.stream(producer):
+            torch.cuda._sleep(25_000_000)
+        api.memcpy_async(inp.data_ptr(), host.data_ptr(), host.nbytes, MemcpyKind.H2D, a)
+        Ops.rearrange(stage, inp.permute(1, 0), stream=a)
+        api.memcpy_async(results[0].data_ptr(), address, host.nbytes, MemcpyKind.D2H, a)
+        del stage
+        stage = workspace.acquire_tensor((65, 33), DataType.I32, b)
+        assert stage.data_ptr() == address
+        with torch.cuda.stream(consumer):
+            torch.cuda._sleep(25_000_000)
+        api.memcpy_async(address, other.data_ptr(), host.nbytes, MemcpyKind.H2D, b)
+        result = stage.permute(1, 0).contiguous(stream=b)
+        api.memcpy_async(results[1].data_ptr(), result.data_ptr(), host.nbytes, MemcpyKind.D2H, b)
+        del stage
+        api.stream_synchronize(b)
+        assert torch.equal(results[0].view(65, 33), host.T)
+        assert torch.equal(results[1], other)
+    finally:
+        api.stream_synchronize(a)
+        api.stream_synchronize(b)
+
+
 def test_rearrange(device_name="cpu"):
     device = wginfer_device(device_name)
     check_layouts(device)
     check_aliases(device)
     check_linear(device)
+    if device_name == "nvidia":
+        check_cuda_streams()
 
 
 if __name__ == "__main__":

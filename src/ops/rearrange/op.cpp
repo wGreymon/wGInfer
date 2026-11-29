@@ -1,5 +1,8 @@
 #include "op.hpp"
 #include "layout.hpp"
+#ifdef ENABLE_NVIDIA_API
+#include "nvidia/rearrange_nvidia.cuh"
+#endif
 
 #include <cstring>
 
@@ -51,6 +54,11 @@ void rearrange(Tensor &out, const Tensor &in, wginferStream_t stream) {
         }
         return;
     }
+#ifdef ENABLE_NVIDIA_API
+    if (in.deviceType() == WGINFER_DEVICE_NVIDIA) {
+        return nvidia::rearrange(out, in, layout, stream);
+    }
+#endif
     EXCEPTION_UNSUPPORTED_DEVICE;
 }
 
