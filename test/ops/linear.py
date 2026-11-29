@@ -45,6 +45,37 @@ def test_op_linear(
         )
 
 
+def test_linear_bias_views(dtype_name):
+    dtype = torch_dtype(dtype_name)
+    device = wginfer_device("nvidia")
+    api = RuntimeAPI(device)
+    x = (torch.arange(17 * 32).reshape(17, 32) % 7 - 3).to(dtype)
+    w = (torch.arange(48 * 32).reshape(48, 32) % 5 - 2).to(dtype)
+    bias = torch.arange(48, dtype=dtype) - 24
+    expected = (x.double() @ w.double().T + bias.double()).to(dtype)
+
+    def padded_view(host, offset):
+        padded = torch.full((host.numel() + 2,), -99, dtype=dtype)
+        padded[offset:offset + host.numel()].copy_(host.flatten())
+        storage = Tensor(padded.shape, dtype=wginfer_dtype(dtype_name), device=device)
+        storage.load(padded.data_ptr())
+        return storage, storage.slice(0, offset, offset + host.numel()).view(*host.shape)
+
+    # Offset each operand independently. Include padding to catch writes outside out.
+    for shifted in (None, "x", "w", "bias", "out"):
+        _, inp = padded_view(x, int(shifted == "x"))
+        _, weight = padded_view(w, int(shifted == "w"))
+        _, b = padded_view(bias, int(shifted == "bias"))
+        start = int(shifted == "out")
+        storage, out = padded_view(torch.zeros_like(expected), start)
+        Ops.linear(out, inp, weight, b)
+        result = torch.empty(storage.numel(), dtype=dtype)
+        api.memcpy_sync(result.data_ptr(), storage.data_ptr(), result.numel() * result.element_size(), MemcpyKind.D2H)
+        target = torch.full_like(result, -99)
+        target[start:start + expected.numel()].copy_(expected.flatten())
+        torch.testing.assert_close(result, target, rtol=0, atol=0)
+
+
 def test_linear_on_stream(device_name, dtype_name, device_id=0):
     device = wginfer_device(device_name)
     api = RuntimeAPI(device)
@@ -140,5 +171,9 @@ if __name__ == "__main__":
         for device_id in ([0, 1, 0] if device_count > 1 else [0]):
             for dtype_name, _, _ in testDtypePrec:
                 test_linear_on_stream(args.device, dtype_name, device_id)
+    if args.device == "nvidia":
+        for dtype_name, _, _ in testDtypePrec:
+            if dtype_name in ("f16", "bf16"):
+                test_linear_bias_views(dtype_name)
 
     print("\033[92mTest passed!\033[0m\n")

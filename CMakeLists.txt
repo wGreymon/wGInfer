@@ -144,7 +144,7 @@ endif()
 if(WGINFER_ENABLE_NVIDIA)
     find_package(CUDAToolkit REQUIRED)
     target_compile_definitions(wginfer PRIVATE ENABLE_NVIDIA_API)
-    target_link_libraries(wginfer PRIVATE CUDA::cudart CUDA::cublas)
+    target_link_libraries(wginfer PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
     set_target_properties(
         wginfer
         PROPERTIES

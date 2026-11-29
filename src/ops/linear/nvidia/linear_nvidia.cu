@@ -3,6 +3,7 @@
 #include "../../../device/blas_handle.hpp"
 #include "../../../utils.hpp"
 #include "../../../utils/gpu_utils.hpp"
+#include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cstddef>
 #include <cstdint>
@@ -59,48 +60,67 @@ inline void linear_cublas_f32(float *out, const float *in, const float *weight,
     launch_add_bias(out, bias, M, N, stream);
 }
 
-inline void linear_cublas_f16(half *out, const half *in, const half *weight,
-                              const half *bias, size_t M, size_t N, size_t K,
-                              cublasHandle_t handle, cudaStream_t stream) {
+bool try_linear_bias_lt(void *out, const void *in, const void *weight, const void *bias,
+                        cudaDataType_t dtype, size_t M, size_t N, size_t K,
+                        cublasHandle_t handle, cudaStream_t stream) {
+    if (!bias || M <= 1 || N == 0 || K == 0) {
+        return false;
+    }
+    // The default cuBLASLt heuristic assumes 256-byte aligned matrix pointers.
+    const auto addresses = reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(in)
+                         | reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(bias);
+    if (addresses % 256 != 0) {
+        return false;
+    }
+
+    cublasLtMatmulDescOpaque_t matmul;
+    const auto transpose = CUBLAS_OP_T;
+    const auto epilogue = CUBLASLT_EPILOGUE_BIAS;
+    cublas_check(cublasLtMatmulDescInit(&matmul, CUBLAS_COMPUTE_32F, CUDA_R_32F), "cuBLASLt matmul descriptor");
+    cublas_check(cublasLtMatmulDescSetAttribute(&matmul, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)),
+                 "cuBLASLt weight transpose");
+    cublas_check(cublasLtMatmulDescSetAttribute(&matmul, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)),
+                 "cuBLASLt bias epilogue");
+    cublas_check(cublasLtMatmulDescSetAttribute(&matmul, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)),
+                 "cuBLASLt bias pointer");
+
+    // Column-major out[N,M] = weight[K,N]^T * in[K,M], with one bias value per output feature.
+    cublasLtMatrixLayoutOpaque_t w_layout, x_layout, y_layout;
+    cublas_check(cublasLtMatrixLayoutInit(&w_layout, dtype, K, N, K), "cuBLASLt weight layout");
+    cublas_check(cublasLtMatrixLayoutInit(&x_layout, dtype, K, M, K), "cuBLASLt input layout");
+    cublas_check(cublasLtMatrixLayoutInit(&y_layout, dtype, N, M, N), "cuBLASLt output layout");
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    cublasStatus_t status = cublasGemmEx(
-        handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N), static_cast<int>(M),
-        static_cast<int>(K), &alpha, weight, CUDA_R_16F, static_cast<int>(K), in,
-        CUDA_R_16F, static_cast<int>(K), &beta, out, CUDA_R_16F, static_cast<int>(N),
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (status == CUBLAS_STATUS_NOT_SUPPORTED) {
-        status = cublasGemmEx(
-            handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N),
-            static_cast<int>(M), static_cast<int>(K), &alpha, weight, CUDA_R_16F,
-            static_cast<int>(K), in, CUDA_R_16F, static_cast<int>(K), &beta, out,
-            CUDA_R_16F, static_cast<int>(N), CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT);
+    const auto status = cublasLtMatmul(reinterpret_cast<cublasLtHandle_t>(handle), &matmul, &alpha,
+                                       weight, &w_layout, in, &x_layout, &beta, out, &y_layout,
+                                       out, &y_layout, nullptr, nullptr, 0, stream);
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
+        return false;
     }
-    cublas_check(status, "cublasGemmEx f16 failed");
-    launch_add_bias(out, bias, M, N, stream);
+    cublas_check(status, "cublasLtMatmul with bias failed");
+    return true;
 }
 
-inline void linear_cublas_bf16(__nv_bfloat16 *out, const __nv_bfloat16 *in,
-                               const __nv_bfloat16 *weight,
-                               const __nv_bfloat16 *bias, size_t M, size_t N,
-                               size_t K, cublasHandle_t handle, cudaStream_t stream) {
+template <typename T>
+void linear_cublas_16bit(T *out, const T *in, const T *weight, const T *bias,
+                         cudaDataType_t dtype, size_t M, size_t N, size_t K,
+                         cublasHandle_t handle, cudaStream_t stream) {
+    if (try_linear_bias_lt(out, in, weight, bias, dtype, M, N, K, handle, stream)) {
+        return;
+    }
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    cublasStatus_t status = cublasGemmEx(
-        handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N), static_cast<int>(M),
-        static_cast<int>(K), &alpha, weight, CUDA_R_16BF, static_cast<int>(K), in,
-        CUDA_R_16BF, static_cast<int>(K), &beta, out, CUDA_R_16BF,
-        static_cast<int>(N), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    const auto gemm = [&](cublasGemmAlgo_t algo) {
+        return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N), static_cast<int>(M),
+                            static_cast<int>(K), &alpha, weight, dtype, static_cast<int>(K),
+                            in, dtype, static_cast<int>(K), &beta, out, dtype, static_cast<int>(N),
+                            CUBLAS_COMPUTE_32F, algo);
+    };
+    auto status = gemm(CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (status == CUBLAS_STATUS_NOT_SUPPORTED) {
-        status = cublasGemmEx(
-            handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N),
-            static_cast<int>(M), static_cast<int>(K), &alpha, weight, CUDA_R_16BF,
-            static_cast<int>(K), in, CUDA_R_16BF, static_cast<int>(K), &beta, out,
-            CUDA_R_16BF, static_cast<int>(N), CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT);
+        status = gemm(CUBLAS_GEMM_DEFAULT);
     }
-    cublas_check(status, "cublasGemmEx bf16 failed");
+    cublas_check(status, "cublasGemmEx 16-bit failed");
     launch_add_bias(out, bias, M, N, stream);
 }
 
@@ -1645,17 +1665,14 @@ void linear(std::byte *out, const std::byte *in, const std::byte *weight,
                           reinterpret_cast<const float *>(bias), M, N, K, handle, cuda_stream);
         break;
     case WGINFER_DTYPE_F16:
-        linear_cublas_f16(reinterpret_cast<half *>(out),
-                          reinterpret_cast<const half *>(in),
-                          reinterpret_cast<const half *>(weight),
-                          reinterpret_cast<const half *>(bias), M, N, K, handle, cuda_stream);
+        linear_cublas_16bit(reinterpret_cast<half *>(out), reinterpret_cast<const half *>(in),
+                            reinterpret_cast<const half *>(weight), reinterpret_cast<const half *>(bias),
+                            CUDA_R_16F, M, N, K, handle, cuda_stream);
         break;
     case WGINFER_DTYPE_BF16:
-        linear_cublas_bf16(reinterpret_cast<__nv_bfloat16 *>(out),
-                           reinterpret_cast<const __nv_bfloat16 *>(in),
-                           reinterpret_cast<const __nv_bfloat16 *>(weight),
-                           reinterpret_cast<const __nv_bfloat16 *>(bias), M, N,
-                           K, handle, cuda_stream);
+        linear_cublas_16bit(reinterpret_cast<__nv_bfloat16 *>(out), reinterpret_cast<const __nv_bfloat16 *>(in),
+                            reinterpret_cast<const __nv_bfloat16 *>(weight), reinterpret_cast<const __nv_bfloat16 *>(bias),
+                            CUDA_R_16BF, M, N, K, handle, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(type);
