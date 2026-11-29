@@ -1,3 +1,4 @@
+#include "ops/rope/op.hpp"
 #include "core.hpp"
 #include "core/workspace/storage_workspace.hpp"
 
@@ -200,6 +201,10 @@ void bind_ops(py::module_ &m) {
         .def_static("rearrange", &PyOps::rearrange, py::arg("out"), py::arg("inp"), py::arg("stream") = 0)
         .def_static("rms_norm", &PyOps::rms_norm, py::arg("out"), py::arg("inp"), py::arg("weight"), py::arg("eps"))
         .def_static("rope", &PyOps::rope, py::arg("out"), py::arg("inp"), py::arg("pos_ids"), py::arg("theta"))
+        .def_static("split_qkv_rope", [](const PyTensor &q, const PyTensor &k, const PyTensor &v,
+                                         const PyTensor &packed, const PyTensor &pos, float theta) {
+            ops::split_qkv_rope(q.tensor(), k.tensor(), v.tensor(), packed.tensor(), pos.tensor(), theta);
+        }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("packed"), py::arg("pos_ids"), py::arg("theta"))
         .def_static(
             "self_attention",
             &PyOps::self_attention,

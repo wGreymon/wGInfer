@@ -3,6 +3,7 @@
 
 #include "../utils.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -286,7 +287,26 @@ tensor_t Tensor::permute(const std::vector<size_t> &order) const {
 // view:改变张量的形状，不复制数据
 // offset不变，根据新的shape计算新的strides
 // 连续型数据张量：直接重塑meta即可
-// TODO: 非连续情况
+tensor_t Tensor::joinRows(std::initializer_list<tensor_t> parts) {
+    if (parts.size() == 0 || !*parts.begin() || (*parts.begin())->ndim() == 0) {
+        return nullptr;
+    }
+    const auto &first = *parts.begin();
+    auto shape = first->shape();
+    shape[0] = 0;
+    size_t offset = first->_offset;
+    for (const auto &part : parts) {
+        if (!part || part->numel() == 0 || part->_storage != first->_storage || part->_offset != offset ||
+            part->dtype() != first->dtype() || part->ndim() != shape.size() || !part->isContiguous() ||
+            !std::equal(shape.begin() + 1, shape.end(), part->shape().begin() + 1)) {
+            return nullptr;
+        }
+        offset += part->numel() * part->elementSize();
+        shape[0] += part->shape()[0];
+    }
+    return tensor_t(new Tensor(contiguousMeta(shape, first->dtype()), first->_storage, first->_offset));
+}
+
 tensor_t Tensor::view(const std::vector<size_t> &shape) const {
     auto meta = contiguousMeta(shape, dtype());
     CHECK_ARGUMENT(meta.numel == numel(), "view must preserve the element count");

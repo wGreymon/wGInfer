@@ -1,6 +1,7 @@
 #pragma once
 #include "../core/wginfer_core.hpp"
 
+#include <initializer_list>
 #include <vector>
 
 namespace wginfer {
@@ -55,6 +56,9 @@ public:
     void debug() const;
 
     bool isContiguous() const;
+
+    // Return a zero-copy leading-axis concatenation when the slices share adjacent storage.
+    static tensor_t joinRows(std::initializer_list<tensor_t> parts);
 
     // Meta Transform
     tensor_t permute(const std::vector<size_t> &order) const;

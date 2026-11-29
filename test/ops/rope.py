@@ -59,6 +59,22 @@ def test_op_rope(
         )
 
 
+def check_packed_qkv(device):
+    for rows, q_heads, kv_heads, dim in ((1, 4, 4, 32), (17, 6, 2, 30), (65, 8, 1, 128)):
+        for dtype, tol in (("f32", 1e-5), ("f16", 1e-3), ("bf16", 1e-2)):
+            x, packed = random_tensor((rows, q_heads + 2 * kv_heads, dim), dtype, device)
+            pos, pos_ids = arrange_tensor(19, 19 + rows, device)
+            shapes = ((rows, h, dim) for h in (q_heads, kv_heads, kv_heads))
+            outputs = [random_tensor(shape, dtype, device)[1] for shape in shapes]
+            Ops.split_qkv_rope(*outputs, packed, pos_ids, 10000.0)
+            q, k, v = x.split((q_heads, kv_heads, kv_heads), dim=1)
+            for actual, source in zip(outputs[:2], (q, k)):
+                ref = torch.empty_like(source)
+                torch_rope(ref, source, pos, 10000.0)
+                assert check_equal(actual, ref, atol=tol, rtol=tol)
+            assert check_equal(outputs[2], v, strict=True)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -80,4 +96,6 @@ if __name__ == "__main__":
         for dtype_name, atol, rtol in testDtypePrec:
             test_op_rope(shape, start_end, dtype_name, atol, rtol, args.device, args.profile)
 
+    if args.device in ("cpu", "nvidia"):
+        check_packed_qkv(args.device)
     print("\033[92mTest passed!\033[0m\n")

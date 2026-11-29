@@ -89,8 +89,9 @@ def check_optional_qkv_biases(reference, device):
         getattr(first.self_attn, name).bias = None
         bias = getattr(second.self_attn, name).bias
         bias.copy_(torch.linspace(-1, 1, bias.numel()))
+    second.self_attn.k_proj.bias = None
     with tempfile.TemporaryDirectory() as directory:
-        reference.save_pretrained(directory)
+        reference.save_pretrained(directory, max_shard_size="16KB")
         model = create_model("qwen2", directory, device).model
     # C++ callers can also represent an absent projection bias with an empty tensor.
     model.set_layer_weight("attn_k_b", 0, Tensor((0,), dtype=DataType.BF16, device=device))

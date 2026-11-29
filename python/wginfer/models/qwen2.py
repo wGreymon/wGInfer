@@ -88,6 +88,35 @@ class Qwen2:
         def set_field(name: str, t: torch.Tensor):
             self.model.set_weight(name, load_wginfer_tensor_from_torch(t))
 
+        # Upload shards straight into their final device rows, including across file boundaries.
+        packed = {}
+        offsets = [0, self.meta.nh * self.meta.dh]
+        kv_width = self.meta.nkvh * self.meta.dh
+        offsets.extend((offsets[-1] + kv_width, offsets[-1] + 2 * kv_width))
+
+        def load_projection(layer, projection, kind, host):
+            if kind == "bias" and host.numel() == 0:
+                return
+            group = (layer, kind)
+            idx = "qkv".index(projection)
+            shape = (offsets[-1], self.meta.hs) if kind == "weight" else (offsets[-1],)
+            if group not in packed:
+                storage = Tensor(shape, dtype=DataType.BF16, device=self._device)
+                if kind == "bias":
+                    zeros = torch.zeros(shape, dtype=torch.bfloat16)
+                    storage.load(zeros.data_ptr())
+                    for j, name in enumerate("qkv"):
+                        self.model.set_layer_weight(f"attn_{name}_b", layer, storage.slice(0, offsets[j], offsets[j+1]))
+                packed[group] = storage
+            view = packed[group].slice(0, offsets[idx], offsets[idx+1])
+            if tuple(host.shape) != tuple(view.shape()):
+                raise ValueError(f"Invalid {projection}_proj.{kind} shape in layer {layer}: {tuple(host.shape)}")
+            host = host.to(dtype=torch.bfloat16, device="cpu").contiguous()
+            view.load(host.data_ptr())
+            if kind == "weight":
+                self.model.set_layer_weight(f"attn_{projection}_w", layer, view)
+
+        packed_names = {f"self_attn.{p}_proj.{kind}": (p, kind) for p in "qkv" for kind in ("weight", "bias")}
         loaded = 0
         skipped = 0
 
@@ -132,6 +161,10 @@ class Qwen2:
                     continue
 
                 suffix = ".".join(parts[3:])
+                if self._device == DeviceType.NVIDIA and suffix in packed_names:
+                    load_projection(layer_idx, *packed_names[suffix], t)
+                    loaded += 1
+                    continue
                 lt = load_wginfer_tensor_from_torch(t)
 
                 if suffix == "input_layernorm.weight":

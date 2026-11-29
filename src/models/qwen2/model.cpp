@@ -249,35 +249,31 @@ void Model::forward_transformer_block(size_t layer_idx, const tensor_t &x, const
     // 1. Pre-attention norm
     ops::rms_norm(x_norm, x, _weights.attn_norm_w[layer_idx], _meta.epsilon);
 
-    // 2. Attention
-    // 2.1 计算 Q, K, V
-    // x_norm: [seqlen, hs]
-    // Q weight: [nh * dh, hs], output: [seqlen, nh * dh]
-    // K weight: [nkvh * dh, hs], output: [seqlen, nkvh * dh]
-    // V weight: [nkvh * dh, hs], output: [seqlen, nkvh * dh]
-
-    auto q_flat = activation(_q_flat, {seqlen, _meta.nh * _meta.dh});
-    auto k_flat = activation(_k_flat, {seqlen, _meta.nkvh * _meta.dh});
-    auto v_flat = activation(_v_flat, {seqlen, _meta.nkvh * _meta.dh});
-
-    ops::linear(q_flat, x_norm, _weights.attn_q_w[layer_idx], optional_bias(_weights.attn_q_b[layer_idx]));
-    ops::linear(k_flat, x_norm, _weights.attn_k_w[layer_idx], optional_bias(_weights.attn_k_b[layer_idx]));
-    ops::linear(v_flat, x_norm, _weights.attn_v_w[layer_idx], optional_bias(_weights.attn_v_b[layer_idx]));
-
-    // Reshape: [seqlen, nh * dh] -> [seqlen, nh, dh]
-    _q = q_flat->view({seqlen, _meta.nh, _meta.dh});
-    _k = k_flat->view({seqlen, _meta.nkvh, _meta.dh});
-    _v = v_flat->view({seqlen, _meta.nkvh, _meta.dh});
-
-    // 2.2 RoPE（只处理本轮新增 token）
+    const size_t q_width = _meta.nh * _meta.dh, kv_width = _meta.nkvh * _meta.dh;
+    const auto &qw = _weights.attn_q_w[layer_idx], &kw = _weights.attn_k_w[layer_idx], &vw = _weights.attn_v_w[layer_idx];
+    const auto qb = optional_bias(_weights.attn_q_b[layer_idx]);
+    const auto kb = optional_bias(_weights.attn_k_b[layer_idx]);
+    const auto vb = optional_bias(_weights.attn_v_b[layer_idx]);
     auto q_rope = activation(_q_rope, {seqlen, _meta.nh, _meta.dh});
     auto k_rope = activation(_k_rope_new, {seqlen, _meta.nkvh, _meta.dh});
-    ops::rope(k_rope, _k, pos_ids_q, _meta.theta);
-    ops::rope(q_rope, _q, pos_ids_q, _meta.theta);
-
-    // 2.3 更新 KV Cache（K 使用 RoPE 后结果，V 保持原值）
-    size_t old_len = total_len - seqlen;
-    update_kv_cache(layer_idx, k_rope, _v, seqlen, old_len);
+    auto value = activation(_v_flat, {seqlen, _meta.nkvh, _meta.dh});
+    auto weights = _device_type == WGINFER_DEVICE_NVIDIA ? Tensor::joinRows({qw, kw, vw}) : nullptr;
+    auto bias = weights ? Tensor::joinRows({qb, kb, vb}) : nullptr;
+    if (weights && (bias || (!qb && !kb && !vb))) {
+        auto packed = activation(_qkv, {seqlen, _meta.nh + 2 * _meta.nkvh, _meta.dh});
+        ops::linear(packed->view({seqlen, q_width + 2 * kv_width}), x_norm, weights, bias);
+        ops::split_qkv_rope(q_rope, k_rope, value, packed, pos_ids_q, _meta.theta);
+    } else {
+        auto q = activation(_q_flat, {seqlen, q_width});
+        auto k = activation(_k_flat, {seqlen, kv_width});
+        ops::linear(q, x_norm, qw, qb);
+        ops::linear(k, x_norm, kw, kb);
+        ops::linear(value->view({seqlen, kv_width}), x_norm, vw, vb);
+        ops::rope(q_rope, q->view(q_rope->shape()), pos_ids_q, _meta.theta);
+        ops::rope(k_rope, k->view(k_rope->shape()), pos_ids_q, _meta.theta);
+    }
+    const size_t old_len = total_len - seqlen;
+    update_kv_cache(layer_idx, k_rope, value, seqlen, old_len);
 
     // 2.4 准备完整的 K 和 V（包含 cache）
     _k_full = _k_cache[layer_idx]->slice(0, 0, total_len);
