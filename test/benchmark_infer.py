@@ -15,6 +15,8 @@ import wginfer
 from huggingface_hub import snapshot_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from wginfer.core import RuntimeAPI
+from wginfer.models._config import load_model_config, resolve_model_config
+from wginfer.models.registry import infer_model_type
 
 from test_utils import torch_device, wginfer_device
 
@@ -48,14 +50,12 @@ def parse_csv(text, caster=str):
 
 
 def resolve_model_path(model_path):
-    model_id = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
-    if model_path:
-        model_path = os.path.expanduser(model_path)
-    if model_path and os.path.isdir(model_path):
+    model_path = os.path.expanduser(model_path)
+    if os.path.isdir(model_path):
         print(f"Loading model from local path: {model_path}")
         return model_path
-    print(f"Loading model from Hugging Face: {model_id}")
-    return snapshot_download(model_id)
+    print(f"Loading model from Hugging Face: {model_path}")
+    return snapshot_download(model_path)
 
 
 def load_hf_model(model_path, device_name):
@@ -68,8 +68,9 @@ def load_hf_model(model_path, device_name):
     return tokenizer, model.to(torch_device(device_name)).eval()
 
 
-def load_wginfer_model(model_path, device_name, model_type):
-    return wginfer.models.create_model(model_type, model_path, wginfer_device(device_name))
+def load_wginfer_model(model_path, device_name):
+    config = resolve_model_config(load_model_config(model_path))
+    return wginfer.models.create_model(infer_model_type(config), model_path, wginfer_device(device_name))
 
 
 def load_tokenizer_only(model_path):
@@ -268,7 +269,7 @@ def run_backend_only(args):
         tokenizer, model = load_hf_model(args.model, args.device)
     elif args.backend_only == "wginfer":
         tokenizer, model_path = load_tokenizer_only(args.model)
-        model = load_wginfer_model(model_path, args.device, args.model_type)
+        model = load_wginfer_model(model_path, args.device)
     else:
         raise ValueError(f"Unknown backend_only value: {args.backend_only}")
 
@@ -286,8 +287,6 @@ def run_backend_subprocess(args, backend, model_path):
         str(Path(__file__).resolve()),
         "--backend-only",
         backend,
-        "--model-type",
-        args.model_type,
         "--device",
         args.device,
         "--prompts",
@@ -334,7 +333,6 @@ def run_backend_subprocess(args, backend, model_path):
 def main():
     parser = argparse.ArgumentParser(description="Benchmark Torch vs wGInfer inference throughput.")
     parser.add_argument("--model", required=True, type=str)
-    parser.add_argument("--model-type", default="qwen2", choices=wginfer.models.supported_model_types(), type=str)
     parser.add_argument("--device", default="nvidia", choices=["cpu", "nvidia", "metax"], type=str)
     parser.add_argument("--prompts", default="short,medium,long", type=str)
     parser.add_argument("--isl", "--input-tokens", type=int,

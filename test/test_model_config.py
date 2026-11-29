@@ -13,6 +13,7 @@ from wginfer.models.qwen3_5 import is_qwen3_5_config
 from wginfer.models.qwen3_5 import parse_qwen3_5_text_meta
 from wginfer.models.registry import create_model
 from wginfer.models.registry import get_model_class
+from wginfer.models.registry import infer_model_type
 from wginfer.models.registry import supported_model_types
 
 
@@ -32,6 +33,7 @@ def test_qwen2_compatible_config():
     }
     view = resolve_model_config(config)
     assert is_qwen2_config(view) is True
+    assert infer_model_type(view) == "qwen2"
     assert is_qwen3_5_config(view) is False
     ensure_qwen2_compatible(view, "/tmp/qwen2")
     assert rope_theta_from_text_config(view.text_config) == 1000000.0
@@ -61,6 +63,8 @@ def test_nested_text_config_and_rope_parameters():
     assert view.has_vision is True
     assert is_qwen2_config(view) is False
     assert is_qwen3_5_config(view) is True
+    assert infer_model_type(view) == "qwen3_5"
+    assert infer_model_type(resolve_model_config({"model_type": "qwen3_5_text"})) == "qwen3_5"
     assert rope_theta_from_text_config(view.text_config) == 10000000.0
 
 
