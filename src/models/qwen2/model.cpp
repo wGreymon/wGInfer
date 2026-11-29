@@ -324,11 +324,11 @@ void Model::forward_transformer_block(size_t layer_idx, tensor_t &x, const tenso
     ops::linear(_gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
     ops::linear(_up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
 
-    ensure_tensor(_swiglu_out, {seqlen, _meta.di}, _meta.dtype);
-    ops::swiglu(_swiglu_out, _gate, _up);
+    // SwiGLU is the last reader of the gate projection.
+    ops::swiglu(_gate, _gate, _up);
 
     ensure_tensor(_mlp_out, {seqlen, _meta.hs}, _meta.dtype);
-    ops::linear(_mlp_out, _swiglu_out, _weights.mlp_down_w[layer_idx], nullptr);
+    ops::linear(_mlp_out, _gate, _weights.mlp_down_w[layer_idx], nullptr);
 
     // 5. 残差连接
     ensure_tensor(_x_mlp, {seqlen, _meta.hs}, _meta.dtype);
