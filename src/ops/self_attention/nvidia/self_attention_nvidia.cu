@@ -119,6 +119,134 @@ __global__ void decode_attention_tiles(float *partials, const T *q, const T *k, 
     }
 }
 
+constexpr int decode_heads_per_block = 2;
+
+template <typename T>
+struct alignas(16) DecodePack {
+    T values[16 / sizeof(T)];
+};
+
+// A block scores one KV tile for two query heads sharing a KV head.
+template <typename T, int WIDTH, bool PAGED>
+__global__ void grouped_decode_attention_tiles(float *partials, const T *q, const T *k, const T *v,
+                                               size_t kv_heads, size_t heads_per_kv, size_t total_len,
+                                               float scale, const int32_t *page_ids, size_t page_size) {
+    constexpr int heads_per_block = decode_heads_per_block;
+    constexpr int columns = WIDTH / 32;
+    constexpr int warps = decode_threads / 32;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const size_t kv_head = blockIdx.y % kv_heads;
+    const size_t group_offset = (blockIdx.y / kv_heads) * heads_per_block;
+    const int heads = static_cast<int>(min(static_cast<size_t>(heads_per_block), heads_per_kv - group_offset));
+    const size_t first_head = kv_head * heads_per_kv + group_offset;
+    const size_t first_key = static_cast<size_t>(blockIdx.x) * decode_keys_per_tile;
+    const int count = static_cast<int>(min(total_len - first_key, static_cast<size_t>(decode_keys_per_tile)));
+    __shared__ size_t rows[decode_keys_per_tile];
+    __shared__ float scores[heads_per_block][decode_keys_per_tile];
+    __shared__ float sums[heads_per_block];
+    __shared__ float maxima[heads_per_block];
+    __shared__ float numerators[warps][heads_per_block][WIDTH];
+
+    if (threadIdx.x < count) {
+        rows[threadIdx.x] = physical_row<PAGED>(first_key + threadIdx.x, page_ids, page_size) * kv_heads + kv_head;
+    }
+    __syncthreads();
+    // A lane loads a contiguous 16-byte piece of a key. A subgroup computes one QK score.
+    using Pack = DecodePack<T>;
+    constexpr int elements = sizeof(Pack) / sizeof(T);
+    constexpr int lanes_per_key = WIDTH / elements;
+    constexpr int keys_per_round = decode_threads / lanes_per_key;
+    const int pack_col = lane % lanes_per_key;
+    // A partial tile can leave neighboring subgroups idle during the shuffle.
+    const unsigned subgroup_mask = (0xffffffffu >> (32 - lanes_per_key)) << (lane - pack_col);
+    const auto *query_packs = reinterpret_cast<const Pack *>(q);
+    const auto *key_packs = reinterpret_cast<const Pack *>(k);
+    float query[heads_per_block][elements] = {};
+#pragma unroll
+    for (int h = 0; h < heads_per_block; ++h) {
+        if (h < heads) {
+            const Pack pack = query_packs[(first_head + h) * lanes_per_key + pack_col];
+#pragma unroll
+            for (int c = 0; c < elements; ++c) query[h][c] = to_float(pack.values[c]);
+        }
+    }
+    for (int key = threadIdx.x / lanes_per_key; key < count; key += keys_per_round) {
+        const Pack pack = key_packs[rows[key] * lanes_per_key + pack_col];
+        float dots[heads_per_block] = {};
+#pragma unroll
+        for (int c = 0; c < elements; ++c) {
+            const float kval = to_float(pack.values[c]);
+#pragma unroll
+            for (int h = 0; h < heads_per_block; ++h) dots[h] += query[h][c] * kval;
+        }
+#pragma unroll
+        for (int h = 0; h < heads_per_block; ++h) {
+            if (h < heads) {
+                float dot = dots[h];
+                for (int delta = lanes_per_key / 2; delta > 0; delta /= 2) {
+                    dot += __shfl_down_sync(subgroup_mask, dot, delta, lanes_per_key);
+                }
+                if (pack_col == 0) scores[h][key] = dot * scale;
+            }
+        }
+    }
+    __syncthreads();
+    // One warp normalizes all 64 scores for one head.
+    if (warp < heads) {
+        const int h = warp;
+        const float a = lane < count ? scores[h][lane] : -INFINITY;
+        const float b = lane + 32 < count ? scores[h][lane + 32] : -INFINITY;
+        float maximum = fmaxf(a, b);
+        for (int delta = 16; delta > 0; delta /= 2) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
+        }
+        const float wa = isfinite(maximum) ? expf(a - maximum) : 0.0f;
+        const float wb = isfinite(maximum) ? expf(b - maximum) : 0.0f;
+        scores[h][lane] = wa;
+        scores[h][lane + 32] = wb;
+        const float sum = warp_sum(wa + wb);
+        if (lane == 0) {
+            sums[h] = sum;
+            maxima[h] = maximum;
+        }
+    }
+    __syncthreads();
+    // Warps accumulate disjoint keys, reusing each V element across both heads.
+    float accum[heads_per_block][columns] = {};
+    for (int key = warp; key < count; key += warps) {
+#pragma unroll
+        for (int c = 0; c < columns; ++c) {
+            const float value = to_float(v[rows[key] * WIDTH + c * 32 + lane]);
+#pragma unroll
+            for (int h = 0; h < heads_per_block; ++h) {
+                if (h < heads) accum[h][c] += scores[h][key] * value;
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < heads_per_block; ++h) {
+        if (h < heads) {
+#pragma unroll
+            for (int c = 0; c < columns; ++c) numerators[warp][h][c * 32 + lane] = accum[h][c];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < heads * WIDTH; i += decode_threads) {
+        const int h = i / WIDTH;
+        const int col = i % WIDTH;
+        float *partial = partials + ((first_head + h) * gridDim.x + blockIdx.x) * (WIDTH + 2);
+        float value = 0.0f;
+#pragma unroll
+        for (int w = 0; w < warps; ++w) value += numerators[w][h][col];
+        partial[col] = value;
+        if (col == 0) {
+            partial[WIDTH] = maxima[h];
+            partial[WIDTH + 1] = sums[h];
+        }
+    }
+}
+
 template <typename T>
 __global__ void merge_decode_attention(T *out, const float *partials, size_t tiles, size_t dv) {
     const size_t head = blockIdx.x;
@@ -346,9 +474,20 @@ static void launch_flash_attention(std::byte *attn_val,
     if (seqlen == 1 && total_len >= 256) {
         const size_t tiles = CEIL(total_len, static_cast<size_t>(decode_keys_per_tile));
         auto *partials = decode_partials(nhead, tiles, dv);
-        decode_attention_tiles<T, PAGED><<<dim3(tiles, nhead), decode_threads>>>(
-            partials, reinterpret_cast<const T *>(q), reinterpret_cast<const T *>(k),
-            reinterpret_cast<const T *>(v), nkvhead, d, dv, total_len, scale, page_ids, page_size);
+        const T *query = reinterpret_cast<const T *>(q);
+        const T *keys = reinterpret_cast<const T *>(k);
+        const T *values = reinterpret_cast<const T *>(v);
+        const auto addresses = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k);
+        if (nhead > nkvhead && d == dv && (d == 64 || d == 128) && addresses % alignof(DecodePack<T>) == 0) {
+            const size_t heads_per_kv = nhead / nkvhead;
+            const dim3 grid(tiles, nkvhead * CEIL(heads_per_kv, decode_heads_per_block));
+            auto kernel = d == 64 ? grouped_decode_attention_tiles<T, 64, PAGED> : grouped_decode_attention_tiles<T, 128, PAGED>;
+            kernel<<<grid, decode_threads>>>(partials, query, keys, values, nkvhead, heads_per_kv,
+                                             total_len, scale, page_ids, page_size);
+        } else {
+            decode_attention_tiles<T, PAGED><<<dim3(tiles, nhead), decode_threads>>>(
+                partials, query, keys, values, nkvhead, d, dv, total_len, scale, page_ids, page_size);
+        }
         CUDA_CHECK(cudaGetLastError());
         merge_decode_attention<<<dim3(nhead, CEIL(dv, static_cast<size_t>(decode_threads))), decode_threads>>>(
             reinterpret_cast<T *>(attn_val), partials, tiles, dv);
