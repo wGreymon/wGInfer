@@ -231,7 +231,6 @@ if(WGINFER_ENABLE_METAX)
     file(MAKE_DIRECTORY "${WGINFER_METAX_GEN_DIR}")
 
     set(WGINFER_METAX_DEVICE_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/device/metax/metax_resource.maca"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/device/metax/metax_runtime_api.maca"
     )
     set(WGINFER_METAX_DEVICE_WRAPPERS)

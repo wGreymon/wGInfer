@@ -1,7 +1,6 @@
 #include "model.hpp"
 #include "../../core/wginfer_core.hpp"
 #include "../../device/runtime_api.hpp"
-#include "../../ops/add/op.hpp"
 #include "../../utils.hpp"
 
 #include <algorithm>

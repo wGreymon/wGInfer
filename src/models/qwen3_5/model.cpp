@@ -259,12 +259,6 @@ tensor_t Model::hostF32ToTensor(
     }
 }
 
-tensor_t Model::hostI64ToTensor(const std::vector<int64_t> &values, const std::vector<size_t> &shape) const {
-    tensor_t tensor = makeTensor(shape, WGINFER_DTYPE_I64);
-    tensor->load(values.data());
-    return tensor;
-}
-
 LinearProjectedTensors Model::projectLinearAttentionInputs(tensor_t x_norm, size_t seqlen, size_t layer_idx) const {
     const size_t key_dim = _meta.linear_num_key_heads * _meta.linear_key_head_dim;
     const size_t value_dim = _meta.linear_num_value_heads * _meta.linear_value_head_dim;

@@ -4,7 +4,6 @@
 #include "../../../core/context/context.hpp"
 #include "../../../device/scoped_device.hpp"
 #include "../../../kv_cache/page_pool.hpp"
-#include "../../../ops/add/op.hpp"
 #include "../../../ops/argmax/nvidia/argmax_nvidia.cuh"
 #include "../../../ops/embedding/nvidia/embedding_nvidia.cuh"
 #include "../../../ops/linear/op.hpp"

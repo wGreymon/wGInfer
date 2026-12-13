@@ -4,7 +4,9 @@
 #include "../../utils.hpp"
 
 #include "cpu/argmax_cpu.hpp"
+#ifdef ENABLE_NVIDIA_API
 #include "nvidia/argmax_nvidia.cuh"
+#endif
 #ifdef ENABLE_METAX_API
 #include "metax/argmax_metax.hpp"
 #endif

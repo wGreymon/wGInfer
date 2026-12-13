@@ -16,16 +16,6 @@ void causal_conv1d_init_state(
     size_t row_stride = 0,
     wginferStream_t stream = nullptr);
 
-void causal_conv1d_step(
-    std::byte *out,
-    std::byte *conv_state,
-    const std::byte *qkv_cur,
-    const std::byte *weight,
-    wginferDataType_t dtype,
-    size_t channels,
-    size_t kernel_size,
-    wginferStream_t stream = nullptr);
-
 void full_attn_prep(
     std::byte *q_out,
     std::byte *gate_out,
@@ -66,20 +56,6 @@ void full_attn_prep_decode_device(
     const size_t *start_pos_ptr,
     float eps,
     float theta,
-    wginferStream_t stream = nullptr);
-
-void split_linear_qkvzab(
-    std::byte *qkv_out,
-    std::byte *z_out,
-    std::byte *a_out,
-    std::byte *b_out,
-    const std::byte *packed,
-    wginferDataType_t dtype,
-    size_t seqlen,
-    size_t qkv_dim,
-    size_t z_dim,
-    size_t a_dim,
-    size_t b_dim,
     wginferStream_t stream = nullptr);
 
 void linear_attn_decode_prep(

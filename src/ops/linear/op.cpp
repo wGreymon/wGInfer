@@ -38,7 +38,7 @@ void linear(const tensor_t &out, const tensor_t &in, const tensor_t &weight,
   CHECK_ARGUMENT(out->shape()[1] == weight->shape()[0],
                  "N dim of out and weight must be the same");
   CHECK_ARGUMENT(in->shape()[1] == weight->shape()[1],
-                 "K dim of inin and weight must be the same");
+                 "K dim of in and weight must be the same");
   CHECK_ARGUMENT(out->dtype() == in->dtype() && out->dtype() == weight->dtype(),
                  "out, in and weight must have the same data type");
   if (bias != nullptr) {

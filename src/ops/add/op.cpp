@@ -34,8 +34,6 @@ void add(const tensor_t &c, const tensor_t &a, const tensor_t &b, wginferStream_
     wginfer::core::context().setDevice(c->deviceType(), c->deviceId());
 
     switch (c->deviceType()) {
-    case WGINFER_DEVICE_CPU:
-        return cpu::add(c->data(), a->data(), b->data(), c->dtype(), c->numel());
 #ifdef ENABLE_NVIDIA_API
     case WGINFER_DEVICE_NVIDIA:
         return nvidia::add(c->data(), a->data(), b->data(), c->dtype(), c->numel(), stream);

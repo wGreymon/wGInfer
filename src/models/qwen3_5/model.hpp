@@ -1,7 +1,6 @@
 #pragma once
 
 #include "decode_graph.hpp"
-#include "../../ops/add/op.hpp"
 #include "../../ops/argmax/op.hpp"
 #include "../../ops/causal_conv1d/op.hpp"
 #include "../../ops/embedding/op.hpp"
@@ -151,7 +150,6 @@ private:
         const std::vector<float> &values,
         const std::vector<size_t> &shape,
         wginferDataType_t dtype) const;
-    tensor_t hostI64ToTensor(const std::vector<int64_t> &values, const std::vector<size_t> &shape) const;
     LinearProjectedTensors projectLinearAttentionInputs(tensor_t x_norm, size_t seqlen, size_t layer_idx) const;
     FullProjectedTensors projectFullAttentionInputs(tensor_t x_norm, size_t seqlen, size_t layer_idx) const;
     LinearPreparedTensors prepareLinearInputs(

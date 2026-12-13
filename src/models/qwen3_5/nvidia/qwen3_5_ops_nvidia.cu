@@ -76,21 +76,6 @@ __device__ __forceinline__ T conv_step_channel(
     return from_float<T>(acc / (1.0f + expf(-acc)));
 }
 
-template <typename T>
-__global__ void causal_conv1d_step_kernel(
-    T *__restrict__ out,
-    T *__restrict__ conv_state,
-    const T *__restrict__ qkv_cur,
-    const T *__restrict__ weight,
-    size_t channels,
-    size_t kernel_size) {
-    const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (c >= channels) {
-        return;
-    }
-    out[c] = conv_step_channel<T>(conv_state, qkv_cur, weight, channels, kernel_size, c);
-}
-
 template <const int BLOCK_SIZE = 256>
 __device__ __forceinline__ float block_reduce_sum(float val) {
     constexpr int warps = BLOCK_SIZE / 32;
@@ -293,26 +278,6 @@ void launch_init_state(
 }
 
 template <typename T>
-void launch_conv_step(
-    std::byte *out,
-    std::byte *conv_state,
-    const std::byte *qkv_cur,
-    const std::byte *weight,
-    size_t channels,
-    size_t kernel_size,
-    cudaStream_t stream) {
-    constexpr int kBlock = 256;
-    const int grid = static_cast<int>(CEIL(channels, static_cast<size_t>(kBlock)));
-    causal_conv1d_step_kernel<T><<<grid, kBlock, 0, stream>>>(
-        reinterpret_cast<T *>(out),
-        reinterpret_cast<T *>(conv_state),
-        reinterpret_cast<const T *>(qkv_cur),
-        reinterpret_cast<const T *>(weight),
-        channels,
-        kernel_size);
-}
-
-template <typename T>
 void launch_full_attn_prep(
     std::byte *q_out,
     std::byte *gate_out,
@@ -396,66 +361,6 @@ void launch_full_attn_prep_decode_device(
         start_pos_ptr,
         eps,
         theta);
-}
-
-template <typename T>
-__global__ void split_linear_qkvzab_kernel(
-    T *__restrict__ qkv_out,
-    T *__restrict__ z_out,
-    T *__restrict__ a_out,
-    T *__restrict__ b_out,
-    const T *__restrict__ packed,
-    size_t seqlen,
-    size_t qkv_dim,
-    size_t z_dim,
-    size_t a_dim,
-    size_t b_dim) {
-    const size_t total_cols = qkv_dim + z_dim + a_dim + b_dim;
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + static_cast<size_t>(threadIdx.x);
-    if (idx >= seqlen * total_cols) {
-        return;
-    }
-    const size_t row = idx / total_cols;
-    const size_t col = idx % total_cols;
-    const T val = packed[idx];
-    if (col < qkv_dim) {
-        qkv_out[row * qkv_dim + col] = val;
-    } else if (col < qkv_dim + z_dim) {
-        z_out[row * z_dim + (col - qkv_dim)] = val;
-    } else if (col < qkv_dim + z_dim + a_dim) {
-        a_out[row * a_dim + (col - qkv_dim - z_dim)] = val;
-    } else {
-        b_out[row * b_dim + (col - qkv_dim - z_dim - a_dim)] = val;
-    }
-}
-
-template <typename T>
-void launch_split_linear_qkvzab(
-    std::byte *qkv_out,
-    std::byte *z_out,
-    std::byte *a_out,
-    std::byte *b_out,
-    const std::byte *packed,
-    size_t seqlen,
-    size_t qkv_dim,
-    size_t z_dim,
-    size_t a_dim,
-    size_t b_dim,
-    cudaStream_t stream) {
-    const size_t total = seqlen * (qkv_dim + z_dim + a_dim + b_dim);
-    constexpr int kBlock = 256;
-    const int grid = static_cast<int>(CEIL(total, static_cast<size_t>(kBlock)));
-    split_linear_qkvzab_kernel<T><<<grid, kBlock, 0, stream>>>(
-        reinterpret_cast<T *>(qkv_out),
-        reinterpret_cast<T *>(z_out),
-        reinterpret_cast<T *>(a_out),
-        reinterpret_cast<T *>(b_out),
-        reinterpret_cast<const T *>(packed),
-        seqlen,
-        qkv_dim,
-        z_dim,
-        a_dim,
-        b_dim);
 }
 
 __device__ __forceinline__ float softplus_stable(float x) {
@@ -1301,35 +1206,6 @@ void causal_conv1d_init_state(
     CUDA_CHECK(cudaGetLastError());
 }
 
-void causal_conv1d_step(
-    std::byte *out,
-    std::byte *conv_state,
-    const std::byte *qkv_cur,
-    const std::byte *weight,
-    wginferDataType_t dtype,
-    size_t channels,
-    size_t kernel_size,
-    wginferStream_t stream) {
-    if (channels == 0 || kernel_size == 0) {
-        return;
-    }
-    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-    switch (dtype) {
-    case WGINFER_DTYPE_F32:
-        launch_conv_step<float>(out, conv_state, qkv_cur, weight, channels, kernel_size, cuda_stream);
-        break;
-    case WGINFER_DTYPE_F16:
-        launch_conv_step<half>(out, conv_state, qkv_cur, weight, channels, kernel_size, cuda_stream);
-        break;
-    case WGINFER_DTYPE_BF16:
-        launch_conv_step<__nv_bfloat16>(out, conv_state, qkv_cur, weight, channels, kernel_size, cuda_stream);
-        break;
-    default:
-        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void full_attn_prep(
     std::byte *q_out,
     std::byte *gate_out,
@@ -1415,42 +1291,6 @@ void full_attn_prep_decode_device(
         launch_full_attn_prep_decode_device<__nv_bfloat16>(
             q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
             nh, nkvh, dh, rotary_dim, start_pos_ptr, eps, theta, cuda_stream);
-        break;
-    default:
-        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void split_linear_qkvzab(
-    std::byte *qkv_out,
-    std::byte *z_out,
-    std::byte *a_out,
-    std::byte *b_out,
-    const std::byte *packed,
-    wginferDataType_t dtype,
-    size_t seqlen,
-    size_t qkv_dim,
-    size_t z_dim,
-    size_t a_dim,
-    size_t b_dim,
-    wginferStream_t stream) {
-    if (seqlen == 0 || (qkv_dim + z_dim + a_dim + b_dim) == 0) {
-        return;
-    }
-    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-    switch (dtype) {
-    case WGINFER_DTYPE_F32:
-        launch_split_linear_qkvzab<float>(
-            qkv_out, z_out, a_out, b_out, packed, seqlen, qkv_dim, z_dim, a_dim, b_dim, cuda_stream);
-        break;
-    case WGINFER_DTYPE_F16:
-        launch_split_linear_qkvzab<half>(
-            qkv_out, z_out, a_out, b_out, packed, seqlen, qkv_dim, z_dim, a_dim, b_dim, cuda_stream);
-        break;
-    case WGINFER_DTYPE_BF16:
-        launch_split_linear_qkvzab<__nv_bfloat16>(
-            qkv_out, z_out, a_out, b_out, packed, seqlen, qkv_dim, z_dim, a_dim, b_dim, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);

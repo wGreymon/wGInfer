@@ -10,23 +10,15 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from .._wginfer.core import DataType
 from .._wginfer.core import DeviceType
-from .._wginfer.core import MemcpyKind
-from .._wginfer.core import RuntimeAPI
 from .._wginfer.core import Tensor
+from .._wginfer.models import Qwen3_5LayerType
+from .._wginfer.models import Qwen3_5Meta
+from .._wginfer.models import Qwen3_5Model
 from ._config import ModelConfigView
 from ._config import UnsupportedModelConfigError
 from ._config import load_model_config
 from ._config import resolve_model_config
 from ._config import rope_theta_from_text_config
-
-try:
-    from .._wginfer.models import Qwen3_5LayerType as _RuntimeQwen3_5LayerType
-    from .._wginfer.models import Qwen3_5Meta as _RuntimeQwen3_5Meta
-    from .._wginfer.models import Qwen3_5Model as _RuntimeQwen3_5Model
-except ImportError:
-    _RuntimeQwen3_5LayerType = None
-    _RuntimeQwen3_5Meta = None
-    _RuntimeQwen3_5Model = None
 
 
 def is_qwen3_5_config(view: ModelConfigView) -> bool:
@@ -222,15 +214,11 @@ class Qwen3_5:
         self._validate_weight_index()
         self.runtime_meta = None
         self.runtime_model = None
-        self._runtime_api = RuntimeAPI(device)
         self._runtime_weights_loaded = False
         self._init_runtime_model()
 
     def _init_runtime_model(self) -> None:
-        if _RuntimeQwen3_5Meta is None or _RuntimeQwen3_5Model is None or _RuntimeQwen3_5LayerType is None:
-            return
-
-        runtime_meta = _RuntimeQwen3_5Meta()
+        runtime_meta = Qwen3_5Meta()
         runtime_meta.dtype = self.meta.dtype
         runtime_meta.nlayer = self.meta.nlayer
         runtime_meta.hs = self.meta.hs
@@ -253,12 +241,12 @@ class Qwen3_5:
         runtime_meta.partial_rotary_factor = self.meta.partial_rotary_factor
 
         layer_type_map = {
-            "linear_attention": _RuntimeQwen3_5LayerType.LINEAR_ATTENTION,
-            "full_attention": _RuntimeQwen3_5LayerType.FULL_ATTENTION,
+            "linear_attention": Qwen3_5LayerType.LINEAR_ATTENTION,
+            "full_attention": Qwen3_5LayerType.FULL_ATTENTION,
         }
         runtime_layer_types = [layer_type_map[layer.layer_type] for layer in self.layers]
         self.runtime_meta = runtime_meta
-        self.runtime_model = _RuntimeQwen3_5Model(runtime_meta, runtime_layer_types, self.device, 0)
+        self.runtime_model = Qwen3_5Model(runtime_meta, runtime_layer_types, self.device, 0)
 
     def _validate_weight_index(self) -> None:
         weight_map = self.weight_index.weight_map
@@ -636,39 +624,17 @@ class Qwen3_5:
         *,
         ignore_eos: bool = False,
     ) -> list[int]:
-        self._ensure_runtime_ready()
-
-        output_tokens = list(inputs)
-        if not output_tokens:
-            return output_tokens
-
-        max_new_tokens = max(int(max_new_tokens), 1)
-        self.runtime_model.reset_cache()
-
-        next_token = int(
-            self.runtime_model.infer(
-                list(output_tokens),
-                int(top_k),
-                float(top_p),
-                float(temperature),
+        generated = list(
+            self.generate_stream(
+                inputs,
+                max_new_tokens=max_new_tokens,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
+                ignore_eos=ignore_eos,
             )
         )
-        output_tokens.append(next_token)
-
-        for _ in range(max_new_tokens - 1):
-            if not ignore_eos and next_token == self.meta.end_token:
-                break
-            next_token = int(
-                self.runtime_model.infer(
-                    [next_token],
-                    int(top_k),
-                    float(top_p),
-                    float(temperature),
-                )
-            )
-            output_tokens.append(next_token)
-
-        return output_tokens
+        return list(inputs) + generated
 
     def generate_stream(
         self,
@@ -681,8 +647,8 @@ class Qwen3_5:
         ignore_eos: bool = False,
     ):
         self._ensure_runtime_ready()
-        output_tokens = list(inputs)
-        if not output_tokens:
+        prompt_tokens = list(inputs)
+        if not prompt_tokens:
             return
 
         max_new_tokens = max(int(max_new_tokens), 1)
@@ -690,13 +656,12 @@ class Qwen3_5:
 
         next_token = int(
             self.runtime_model.infer(
-                list(output_tokens),
+                prompt_tokens,
                 int(top_k),
                 float(top_p),
                 float(temperature),
             )
         )
-        output_tokens.append(next_token)
         yield next_token
 
         for _ in range(max_new_tokens - 1):
@@ -710,5 +675,4 @@ class Qwen3_5:
                     float(temperature),
                 )
             )
-            output_tokens.append(next_token)
             yield next_token

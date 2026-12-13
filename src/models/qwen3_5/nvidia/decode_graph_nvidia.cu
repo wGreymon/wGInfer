@@ -734,8 +734,6 @@ private:
             _d_full_v = Tensor::create({1, kv_dim}, meta.dtype, WGINFER_DEVICE_NVIDIA, _device_id);
             _d_full_q_rope = Tensor::create({1, meta.nh, meta.dh}, meta.dtype, WGINFER_DEVICE_NVIDIA, _device_id);
             _d_full_gate = Tensor::create({1, o_in}, meta.dtype, WGINFER_DEVICE_NVIDIA, _device_id);
-            _d_full_attn_out = Tensor::create({1, meta.nh, meta.dh}, meta.dtype, WGINFER_DEVICE_NVIDIA, _device_id);
-            _d_full_attn_out_flat = _d_full_attn_out->view({1, o_in});
             _d_full_gated = Tensor::create({1, o_in}, meta.dtype, WGINFER_DEVICE_NVIDIA, _device_id);
             _d_partials = Tensor::create({meta.nh, _max_decode_splits, meta.dh + 2}, WGINFER_DTYPE_F32,
                                          WGINFER_DEVICE_NVIDIA, _device_id);
@@ -1173,8 +1171,6 @@ private:
         _d_full_v.reset();
         _d_full_q_rope.reset();
         _d_full_gate.reset();
-        _d_full_attn_out.reset();
-        _d_full_attn_out_flat.reset();
         _d_full_gated.reset();
         _d_partials.reset();
 
@@ -1234,8 +1230,6 @@ private:
     tensor_t _d_full_v;
     tensor_t _d_full_q_rope;
     tensor_t _d_full_gate;
-    tensor_t _d_full_attn_out;
-    tensor_t _d_full_attn_out_flat;
     tensor_t _d_full_gated;
     tensor_t _d_partials;
 
