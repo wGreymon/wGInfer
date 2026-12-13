@@ -120,14 +120,34 @@ private:
     std::vector<tensor_t> _linear_qkv_history_gpu;
     std::vector<size_t> _linear_qkv_history_rows;
 
+    mutable TensorBuffer _buf_input_ids;
+    mutable TensorBuffer _buf_x;
+    mutable TensorBuffer _buf_x_norm;
+    mutable TensorBuffer _buf_scratch_a;
+    mutable TensorBuffer _buf_scratch_b;
+    mutable TensorBuffer _buf_scratch_c;
+    mutable TensorBuffer _buf_scratch_d;
+    mutable TensorBuffer _buf_scratch_e;
+    mutable TensorBuffer _buf_scratch_f;
+    mutable TensorBuffer _buf_scratch_g;
+    mutable TensorBuffer _buf_scratch_h;
+    mutable TensorBuffer _buf_lin_a;
+    mutable TensorBuffer _buf_lin_b;
+    mutable TensorBuffer _buf_lin_g;
+    mutable TensorBuffer _buf_lin_beta;
+    mutable TensorBuffer _buf_logits;
+    mutable TensorBuffer _buf_max_idx;
+    mutable TensorBuffer _buf_max_val;
+    mutable TensorBuffer _buf_argmax_ws;
+
     tensor_t makeTensor(const std::vector<size_t> &shape, wginferDataType_t dtype) const;
+    tensor_t scratch(TensorBuffer &buffer, const std::vector<size_t> &shape, wginferDataType_t dtype) const;
     std::vector<float> tensorToHostF32(tensor_t tensor) const;
     tensor_t hostF32ToTensor(
         const std::vector<float> &values,
         const std::vector<size_t> &shape,
         wginferDataType_t dtype) const;
     tensor_t hostI64ToTensor(const std::vector<int64_t> &values, const std::vector<size_t> &shape) const;
-    tensor_t runAttentionInputNorm(tensor_t x, size_t layer_idx) const;
     LinearProjectedTensors projectLinearAttentionInputs(tensor_t x_norm, size_t seqlen, size_t layer_idx) const;
     FullProjectedTensors projectFullAttentionInputs(tensor_t x_norm, size_t seqlen, size_t layer_idx) const;
     LinearPreparedTensors prepareLinearInputs(
@@ -143,17 +163,17 @@ private:
         size_t layer_idx,
         size_t required_rows,
         size_t preserved_rows);
-    tensor_t finalLogitsFromHidden(tensor_t hidden, size_t seqlen) const;
+    tensor_t finalLogitsFromHidden(tensor_t x_norm, size_t seqlen, size_t output_rows) const;
     tensor_t applyFullAttentionGate(tensor_t attn_flat, tensor_t gate, size_t seqlen) const;
-    tensor_t runMLPBlock(tensor_t x, size_t layer_idx) const;
-    tensor_t prefillDecoderLayer(tensor_t x, size_t layer_idx, size_t start_pos);
-    tensor_t decodeDecoderLayer(tensor_t x, size_t layer_idx, size_t start_pos);
+    void runMLPBlock(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t output_rows) const;
+    void prefillDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t start_pos, size_t output_rows);
+    void decodeDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t start_pos);
 
-    tensor_t prefillLinearAttentionLayer(tensor_t x, size_t layer_idx);
-    tensor_t decodeLinearAttentionLayer(tensor_t x, size_t layer_idx);
-    tensor_t prefillFullAttentionLayer(tensor_t x, size_t layer_idx, size_t start_pos);
-    tensor_t decodeFullAttentionLayer(tensor_t x, size_t layer_idx, size_t start_pos);
-    tensor_t prefillLogits(const int64_t *token_ids, size_t ntoken);
+    tensor_t prefillLinearAttentionLayer(tensor_t x_norm, size_t layer_idx);
+    tensor_t decodeLinearAttentionLayer(tensor_t x_norm, size_t layer_idx);
+    tensor_t prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos);
+    tensor_t decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos);
+    tensor_t prefillLogits(const int64_t *token_ids, size_t ntoken, size_t output_rows);
     tensor_t decodeOneTokenLogits(int64_t token_id);
 
     int64_t greedyNextToken(tensor_t logits) const;
