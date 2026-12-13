@@ -18,7 +18,7 @@ void argmax_(int64_t *max_idx, T *max_val, const T *vals, size_t numel) {
         if (std::is_same_v<T, wginfer::bf16_t> || std::is_same_v<T, wginfer::fp16_t>) {
             *max_val = wginfer::utils::cast<T>(0.0f);
         } else {
-            *max_val = T{};  
+            *max_val = T{};
         }
         return;
     }
@@ -31,7 +31,7 @@ void argmax_(int64_t *max_idx, T *max_val, const T *vals, size_t numel) {
         float max_val_float = wginfer::utils::cast<float>(vals[0]);
         for (size_t i = 1; i < numel; ++i) {
             float cur_val_float = wginfer::utils::cast<float>(vals[i]);
-            if (cur_val_float > max_val_float) {    
+            if (cur_val_float > max_val_float) {
                 max_val_float = cur_val_float;
                 tmp_max_val = vals[i];
                 tmp_max_idx = i;

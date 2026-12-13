@@ -22,7 +22,7 @@ void argmax(tensor_t max_idx, tensor_t max_val, tensor_t vals) {
     CHECK_ARGUMENT(vals->ndim() == 1, "vals only support 1D tensor for now");
     CHECK_ARGUMENT(max_idx->ndim() == 1 && max_idx->numel() == 1, "max_idx should be a single element");
     CHECK_ARGUMENT(max_val->ndim() == 1 && max_val->numel() == 1, "max_val should be a single element");
-    
+
     // 3. 检测张量数据类型，目前仅支持Int64类型，max_index与pytorch对齐，使用64位
     CHECK_SAME_DTYPE(max_idx->dtype(), WGINFER_DTYPE_I64);
     CHECK_SAME_DTYPE(max_val->dtype(), vals->dtype());
@@ -33,14 +33,14 @@ void argmax(tensor_t max_idx, tensor_t max_val, tensor_t vals) {
 
     // 5. 设置上下文，切换当前计算上下文到张量所在设备
     wginfer::core::context().setDevice(vals->deviceType(), vals->deviceId());
-    
+
     switch (vals->deviceType()) {
     case WGINFER_DEVICE_CPU:
-        return cpu::argmax(reinterpret_cast<int64_t*>(max_idx->data()), max_val->data(), vals->data(), 
+        return cpu::argmax(reinterpret_cast<int64_t*>(max_idx->data()), max_val->data(), vals->data(),
                      vals->dtype(), vals->numel());
 #ifdef ENABLE_NVIDIA_API
     case WGINFER_DEVICE_NVIDIA:
-        return nvidia::argmax(reinterpret_cast<int64_t*>(max_idx->data()), reinterpret_cast<std::byte*>(max_val->data()), reinterpret_cast<const std::byte*>(vals->data()), 
+        return nvidia::argmax(reinterpret_cast<int64_t*>(max_idx->data()), reinterpret_cast<std::byte*>(max_val->data()), reinterpret_cast<const std::byte*>(vals->data()),
                      vals->dtype(), vals->numel());
 #endif
 #ifdef ENABLE_METAX_API

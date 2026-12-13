@@ -14,7 +14,7 @@ void swiglu_(T *out, const T *gate, const T *up, size_t numel) {
 }
 
 namespace wginfer::ops::cpu {
-void swiglu(std::byte *out, const std::byte *gate, const std::byte *up, 
+void swiglu(std::byte *out, const std::byte *gate, const std::byte *up,
             wginferDataType_t type, size_t numel) {
     switch (type) {
     case WGINFER_DTYPE_F16:

@@ -45,7 +45,7 @@ public:
                                   wginferDataType_t dtype, wginferStream_t stream = nullptr);
 
     ~Tensor() = default;
-    
+
     // Info
     std::byte *data();
     const std::byte *data() const;

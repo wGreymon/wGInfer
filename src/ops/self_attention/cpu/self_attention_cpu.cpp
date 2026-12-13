@@ -32,7 +32,7 @@ static void self_attention_(std::byte *attn_val,
     std::vector<float> scores(seqlen * total_len);
 
     // 遍历层级：head(头)--->seqlen(序列长度)
-    for (size_t h = 0; h < nhead; ++h) {          
+    for (size_t h = 0; h < nhead; ++h) {
         const size_t kv_head = h * nkvhead / nhead;
 
         // 1. Scores: (seqlen, total_len), A[i,j] = scale * q[i,h,:] @ k[j,kv_head,:]

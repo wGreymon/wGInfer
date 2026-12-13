@@ -17,13 +17,13 @@ void rms_norm(tensor_t out, tensor_t in, tensor_t weight, float eps) {
     CHECK_ARGUMENT(out->ndim() == 2, "out must be 2d");
     CHECK_ARGUMENT(in->ndim() == 2, "in must be 2d");
     CHECK_ARGUMENT(weight->ndim() == 1, "weight must be 1d");
-    CHECK_ARGUMENT(out->shape()[0] == in->shape()[0] && out->shape()[1] == in->shape()[1], 
+    CHECK_ARGUMENT(out->shape()[0] == in->shape()[0] && out->shape()[1] == in->shape()[1],
                    "out's shape must be same as in's shape");
-    CHECK_ARGUMENT(weight->shape()[0] == out->shape()[1], 
+    CHECK_ARGUMENT(weight->shape()[0] == out->shape()[1],
                    "weight and out must have equal N");
     CHECK_ARGUMENT(out->dtype() == in->dtype() && out->dtype() == weight->dtype(),
                    "tensors must have the same dtype");
-    ASSERT(out->isContiguous() && in->isContiguous() && weight->isContiguous(), 
+    ASSERT(out->isContiguous() && in->isContiguous() && weight->isContiguous(),
             "tensors must be contiguous");
 
     // 2. 设置设备上下文

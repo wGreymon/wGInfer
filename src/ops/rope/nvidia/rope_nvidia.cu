@@ -11,27 +11,27 @@ namespace {
 
 template <typename T>
 __device__ void rotate_head(T *out, const T *in, const T *bias, float pos_val, size_t head_dim, float theta) {
-  const size_t half = head_dim / 2;
-  for (size_t j = threadIdx.x; j < half; j += blockDim.x) {
-    const float exponent = (2.0f * static_cast<float>(j)) / static_cast<float>(head_dim);
-    const float denom = powf(theta, exponent);
-    const float phi = pos_val / denom;
-    float sinv, cosv;
-    sincosf(phi, &sinv, &cosv);
+    const size_t half = head_dim / 2;
+    for (size_t j = threadIdx.x; j < half; j += blockDim.x) {
+        const float exponent = (2.0f * static_cast<float>(j)) / static_cast<float>(head_dim);
+        const float denom = powf(theta, exponent);
+        const float phi = pos_val / denom;
+        float sinv, cosv;
+        sincosf(phi, &sinv, &cosv);
 
-    float a = to_float(in[j]);
-    float b = to_float(in[j + half]);
-    if (bias != nullptr) {
-      a = to_float(from_float<T>(a + to_float(bias[j])));
-      b = to_float(from_float<T>(b + to_float(bias[j + half])));
+        float a = to_float(in[j]);
+        float b = to_float(in[j + half]);
+        if (bias != nullptr) {
+            a = to_float(from_float<T>(a + to_float(bias[j])));
+            b = to_float(from_float<T>(b + to_float(bias[j + half])));
+        }
+
+        const float outa = a * cosv - b * sinv;
+        const float outb = b * cosv + a * sinv;
+
+        out[j] = from_float<T>(outa);
+        out[j + half] = from_float<T>(outb);
     }
-
-    const float outa = a * cosv - b * sinv;
-    const float outb = b * cosv + a * sinv;
-
-    out[j] = from_float<T>(outa);
-    out[j + half] = from_float<T>(outb);
-  }
 }
 
 template <typename T>
@@ -157,37 +157,37 @@ namespace wginfer::ops::nvidia {
 void rope(std::byte *out, const std::byte *in, const int64_t *pos_ids,
           wginferDataType_t type, size_t seqlen, size_t nhead, size_t head_dim,
           float theta, wginferStream_t stream) {
-  if (seqlen == 0 || nhead == 0 || head_dim == 0) {
-    return;
-  }
+    if (seqlen == 0 || nhead == 0 || head_dim == 0) {
+        return;
+    }
 
-  const size_t total_heads = seqlen * nhead;
-  constexpr int block_size = 256;
-  const int grid_size = static_cast<int>(total_heads);
-  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    const size_t total_heads = seqlen * nhead;
+    constexpr int block_size = 256;
+    const int grid_size = static_cast<int>(total_heads);
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
 
-  switch (type) {
-  case WGINFER_DTYPE_F32:
-    rope_kernel<float><<<grid_size, block_size, 0, cuda_stream>>>(
-        reinterpret_cast<float *>(out), reinterpret_cast<const float *>(in),
-        pos_ids, nhead, head_dim, theta);
-    break;
-  case WGINFER_DTYPE_F16:
-    rope_kernel<half><<<grid_size, block_size, 0, cuda_stream>>>(
-        reinterpret_cast<half *>(out), reinterpret_cast<const half *>(in),
-        pos_ids, nhead, head_dim, theta);
-    break;
-  case WGINFER_DTYPE_BF16:
-    rope_kernel<__nv_bfloat16>
-        <<<grid_size, block_size, 0, cuda_stream>>>(reinterpret_cast<__nv_bfloat16 *>(out),
-                                    reinterpret_cast<const __nv_bfloat16 *>(in),
-                                    pos_ids, nhead, head_dim, theta);
-    break;
-  default:
-    EXCEPTION_UNSUPPORTED_DATATYPE(type);
-  }
+    switch (type) {
+    case WGINFER_DTYPE_F32:
+        rope_kernel<float><<<grid_size, block_size, 0, cuda_stream>>>(
+            reinterpret_cast<float *>(out), reinterpret_cast<const float *>(in),
+            pos_ids, nhead, head_dim, theta);
+        break;
+    case WGINFER_DTYPE_F16:
+        rope_kernel<half><<<grid_size, block_size, 0, cuda_stream>>>(
+            reinterpret_cast<half *>(out), reinterpret_cast<const half *>(in),
+            pos_ids, nhead, head_dim, theta);
+        break;
+    case WGINFER_DTYPE_BF16:
+        rope_kernel<__nv_bfloat16>
+            <<<grid_size, block_size, 0, cuda_stream>>>(reinterpret_cast<__nv_bfloat16 *>(out),
+                                        reinterpret_cast<const __nv_bfloat16 *>(in),
+                                        pos_ids, nhead, head_dim, theta);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
 
-  CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void split_qkv_rope(std::byte *q, std::byte *k, std::byte *v, const std::byte *packed, const int64_t *pos,

@@ -42,7 +42,7 @@ struct WginferRuntimeAPI {
 };
 
 namespace wginfer::device {
-    
+
 const WginferRuntimeAPI *getRuntimeAPI(wginferDeviceType_t device_type);
 
 const WginferRuntimeAPI *getUnsupportedRuntimeAPI();

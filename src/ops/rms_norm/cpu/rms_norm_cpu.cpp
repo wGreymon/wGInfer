@@ -36,19 +36,19 @@ void rms_norm(std::byte *out,
                size_t M, size_t N, float eps){
     switch (dataType) {
     case WGINFER_DTYPE_F16:
-        return rms_norm_(reinterpret_cast<wginfer::fp16_t *>(out), 
-                         reinterpret_cast<const wginfer::fp16_t *>(in), 
-                         reinterpret_cast<const wginfer::fp16_t *>(weight), 
+        return rms_norm_(reinterpret_cast<wginfer::fp16_t *>(out),
+                         reinterpret_cast<const wginfer::fp16_t *>(in),
+                         reinterpret_cast<const wginfer::fp16_t *>(weight),
                          M, N, eps);
     case WGINFER_DTYPE_BF16:
-        return rms_norm_(reinterpret_cast<wginfer::bf16_t *>(out), 
-                         reinterpret_cast<const wginfer::bf16_t *>(in), 
-                         reinterpret_cast<const wginfer::bf16_t *>(weight), 
+        return rms_norm_(reinterpret_cast<wginfer::bf16_t *>(out),
+                         reinterpret_cast<const wginfer::bf16_t *>(in),
+                         reinterpret_cast<const wginfer::bf16_t *>(weight),
                          M, N, eps);
     case WGINFER_DTYPE_F32:
-        return rms_norm_(reinterpret_cast<float *>(out), 
-                         reinterpret_cast<const float *>(in), 
-                         reinterpret_cast<const float *>(weight), 
+        return rms_norm_(reinterpret_cast<float *>(out),
+                         reinterpret_cast<const float *>(in),
+                         reinterpret_cast<const float *>(weight),
                          M, N, eps);
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dataType);
