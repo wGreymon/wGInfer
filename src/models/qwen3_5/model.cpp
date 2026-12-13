@@ -519,10 +519,44 @@ LinearPreparedTensors Model::prepareLinearInputs(
 
 tensor_t Model::prefillLinearAttentionLayer(tensor_t x_norm, size_t layer_idx) {
     const size_t seqlen = x_norm->shape()[0];
+    const size_t key_dim = _meta.linear_num_key_heads * _meta.linear_key_head_dim;
     const size_t value_dim = _meta.linear_num_value_heads * _meta.linear_value_head_dim;
-    LinearProjectedTensors projected = projectLinearAttentionInputs(x_norm, seqlen, layer_idx);
-
-    const size_t qkv_dim = projected.qkv->shape()[1];
+    const size_t qkv_dim = key_dim * 2 + value_dim;
+    LinearProjectedTensors projected;
+#ifdef ENABLE_NVIDIA_API
+    if (_device_type == WGINFER_DEVICE_NVIDIA) {
+        if (tensor_t packed_w = Tensor::joinRows({
+                _weights.linear_attn_qkv_w[layer_idx],
+                _weights.linear_attn_z_w[layer_idx],
+                _weights.linear_attn_a_w[layer_idx],
+                _weights.linear_attn_b_w[layer_idx]})) {
+            const size_t total_dim = qkv_dim + value_dim + 2 * _meta.linear_num_value_heads;
+            tensor_t packed = scratch(_buf_scratch_g, {seqlen, total_dim}, _meta.dtype);
+            ops::linear(packed, x_norm, packed_w, nullptr);
+            projected.qkv = scratch(_buf_scratch_a, {seqlen, qkv_dim}, _meta.dtype);
+            projected.z = scratch(_buf_scratch_c, {seqlen, value_dim}, _meta.dtype);
+            projected.a = scratch(_buf_lin_a, {seqlen, _meta.linear_num_value_heads}, _meta.dtype);
+            projected.b = scratch(_buf_lin_b, {seqlen, _meta.linear_num_value_heads}, _meta.dtype);
+            nvidia::split_linear_qkvzab(
+                projected.qkv->data(),
+                projected.z->data(),
+                projected.a->data(),
+                projected.b->data(),
+                packed->data(),
+                _meta.dtype,
+                seqlen,
+                qkv_dim,
+                value_dim,
+                _meta.linear_num_value_heads,
+                _meta.linear_num_value_heads);
+        } else {
+            projected = projectLinearAttentionInputs(x_norm, seqlen, layer_idx);
+        }
+    } else
+#endif
+    {
+        projected = projectLinearAttentionInputs(x_norm, seqlen, layer_idx);
+    }
     const size_t keep = (_meta.linear_conv_kernel_dim > 0) ? (_meta.linear_conv_kernel_dim - 1) : 0;
     if (keep > 0) {
         if (!_linear_qkv_history_gpu[layer_idx] ||
@@ -609,30 +643,115 @@ tensor_t Model::prefillLinearAttentionLayer(tensor_t x_norm, size_t layer_idx) {
 }
 
 tensor_t Model::decodeLinearAttentionLayer(tensor_t x_norm, size_t layer_idx) {
+    const size_t key_dim = _meta.linear_num_key_heads * _meta.linear_key_head_dim;
     const size_t value_dim = _meta.linear_num_value_heads * _meta.linear_value_head_dim;
-    LinearProjectedTensors projected = projectLinearAttentionInputs(x_norm, 1, layer_idx);
-
-    const size_t qkv_dim = projected.qkv->shape()[1];
-    const size_t keep = (_meta.linear_conv_kernel_dim > 0) ? (_meta.linear_conv_kernel_dim - 1) : 0;
-    tensor_t last_mixed_qkv;
+    const size_t qkv_dim = key_dim * 2 + value_dim;
 #ifdef ENABLE_NVIDIA_API
-    if (_device_type == WGINFER_DEVICE_NVIDIA) {
-        last_mixed_qkv = scratch(_buf_scratch_b, {1, qkv_dim}, _meta.dtype);
+    if (_device_type == WGINFER_DEVICE_NVIDIA && _meta.linear_conv_kernel_dim >= 1) {
+        const size_t total_dim = qkv_dim + value_dim + 2 * _meta.linear_num_value_heads;
+        tensor_t z_view;
+        const std::byte *qkv_ptr = nullptr;
+        const std::byte *a_ptr = nullptr;
+        const std::byte *b_ptr = nullptr;
+        if (tensor_t packed_w = Tensor::joinRows({
+                _weights.linear_attn_qkv_w[layer_idx],
+                _weights.linear_attn_z_w[layer_idx],
+                _weights.linear_attn_a_w[layer_idx],
+                _weights.linear_attn_b_w[layer_idx]})) {
+            tensor_t packed = scratch(_buf_scratch_a, {1, total_dim}, _meta.dtype);
+            ops::linear(packed, x_norm, packed_w, nullptr);
+            const size_t elem_size = packed->elementSize();
+            qkv_ptr = packed->data();
+            z_view = packed->view({total_dim})
+                         ->slice(0, qkv_dim, qkv_dim + value_dim)
+                         ->view({_meta.linear_num_value_heads, _meta.linear_value_head_dim});
+            a_ptr = qkv_ptr + (qkv_dim + value_dim) * elem_size;
+            b_ptr = a_ptr + _meta.linear_num_value_heads * elem_size;
+        } else {
+            LinearProjectedTensors projected = projectLinearAttentionInputs(x_norm, 1, layer_idx);
+            qkv_ptr = projected.qkv->data();
+            z_view = projected.z->view({_meta.linear_num_value_heads, _meta.linear_value_head_dim});
+            a_ptr = projected.a->data();
+            b_ptr = projected.b->data();
+        }
+
+        const size_t keep = _meta.linear_conv_kernel_dim - 1;
+        std::byte *conv_state_ptr = nullptr;
         if (keep > 0) {
             ASSERT(_linear_qkv_history_gpu[layer_idx] != nullptr, "decodeLinearAttentionLayer: missing conv state");
-            nvidia::causal_conv1d_step(
-                last_mixed_qkv->data(),
-                _linear_qkv_history_gpu[layer_idx]->data(),
-                projected.qkv->data(),
-                _weights.linear_attn_conv_w[layer_idx]->data(),
-                _meta.dtype,
-                qkv_dim,
-                _meta.linear_conv_kernel_dim);
-        } else {
-            ops::causal_conv1d(last_mixed_qkv, projected.qkv, _weights.linear_attn_conv_w[layer_idx]);
+            conv_state_ptr = _linear_qkv_history_gpu[layer_idx]->data();
         }
-    } else
+        tensor_t q = scratch(_buf_scratch_d, {1, _meta.linear_num_value_heads, _meta.linear_key_head_dim}, _meta.dtype);
+        tensor_t k = scratch(_buf_scratch_e, {1, _meta.linear_num_value_heads, _meta.linear_key_head_dim}, _meta.dtype);
+        tensor_t v = scratch(_buf_scratch_f, {1, _meta.linear_num_value_heads, _meta.linear_value_head_dim}, _meta.dtype);
+        tensor_t g = scratch(_buf_lin_g, {1, _meta.linear_num_value_heads}, WGINFER_DTYPE_F32);
+        tensor_t beta = scratch(_buf_lin_beta, {1, _meta.linear_num_value_heads}, WGINFER_DTYPE_F32);
+        const float q_scale = _meta.linear_key_head_dim == 0
+            ? 1.0f
+            : std::pow(static_cast<float>(_meta.linear_key_head_dim), -0.5f);
+        nvidia::linear_attn_decode_prep(
+            q->data(),
+            k->data(),
+            v->data(),
+            g->data(),
+            beta->data(),
+            conv_state_ptr,
+            qkv_ptr,
+            a_ptr,
+            b_ptr,
+            _weights.linear_attn_conv_w[layer_idx]->data(),
+            _weights.linear_attn_a_log[layer_idx]->data(),
+            _weights.linear_attn_dt_bias[layer_idx]->data(),
+            _meta.dtype,
+            _weights.linear_attn_a_log[layer_idx]->dtype(),
+            _weights.linear_attn_dt_bias[layer_idx]->dtype(),
+            _meta.linear_num_key_heads,
+            _meta.linear_num_value_heads,
+            _meta.linear_key_head_dim,
+            _meta.linear_value_head_dim,
+            _meta.linear_conv_kernel_dim,
+            1e-6f,
+            q_scale);
+
+        ASSERT(_linear_recurrent_state[layer_idx] != nullptr, "decodeLinearAttentionLayer: missing recurrent state");
+        // Keep _buf_scratch_a untouched while z_view aliases it in the packed path.
+        tensor_t core_attn = scratch(
+            _buf_scratch_b,
+            {1, _meta.linear_num_value_heads, _meta.linear_value_head_dim},
+            _meta.dtype);
+        ops::linear_attention(
+            core_attn,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            _linear_recurrent_state[layer_idx],
+            _linear_recurrent_state[layer_idx]);
+
+        tensor_t core_attn_2d =
+            core_attn->view({_meta.linear_num_value_heads, _meta.linear_value_head_dim});
+        tensor_t gated = scratch(
+            _buf_scratch_d,
+            {_meta.linear_num_value_heads, _meta.linear_value_head_dim},
+            _meta.dtype);
+        ops::gated_rms_norm(
+            gated,
+            core_attn_2d,
+            z_view,
+            _weights.linear_attn_norm_w[layer_idx],
+            _meta.epsilon);
+
+        tensor_t gated_flat = gated->view({1, value_dim});
+        tensor_t attn_proj = scratch(_buf_scratch_b, {1, _meta.hs}, _meta.dtype);
+        ops::linear(attn_proj, gated_flat, _weights.linear_attn_o_w[layer_idx], nullptr);
+        return attn_proj;
+    }
 #endif
+    LinearProjectedTensors projected = projectLinearAttentionInputs(x_norm, 1, layer_idx);
+
+    const size_t keep = (_meta.linear_conv_kernel_dim > 0) ? (_meta.linear_conv_kernel_dim - 1) : 0;
+    tensor_t last_mixed_qkv;
     {
         const size_t elem_size = projected.qkv->elementSize();
         const size_t history_rows = _linear_qkv_history_rows[layer_idx];
@@ -716,7 +835,6 @@ tensor_t Model::decodeLinearAttentionLayer(tensor_t x_norm, size_t layer_idx) {
 
 tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos) {
     const size_t seqlen = x_norm->shape()[0];
-    FullProjectedTensors projected = projectFullAttentionInputs(x_norm, seqlen, layer_idx);
     const size_t rotary_dim = static_cast<size_t>(_meta.dh * _meta.partial_rotary_factor) & ~1ULL;
 
     tensor_t q, gate, k, v;
@@ -724,6 +842,29 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
 
 #ifdef ENABLE_NVIDIA_API
     if (_device_type == WGINFER_DEVICE_NVIDIA) {
+        const std::byte *q_ptr = nullptr;
+        const std::byte *k_ptr = nullptr;
+        const std::byte *v_ptr = nullptr;
+        size_t packed_stride = 0;
+        if (tensor_t qkv_w = Tensor::joinRows({
+                _weights.full_attn_q_w[layer_idx],
+                _weights.full_attn_k_w[layer_idx],
+                _weights.full_attn_v_w[layer_idx]})) {
+            const size_t q_dim = _meta.nh * _meta.dh * 2;
+            const size_t kv_dim = _meta.nkvh * _meta.dh;
+            packed_stride = q_dim + 2 * kv_dim;
+            tensor_t qkv_proj = scratch(_buf_scratch_a, {seqlen, packed_stride}, _meta.dtype);
+            ops::linear(qkv_proj, x_norm, qkv_w, nullptr);
+            const size_t elem_size = qkv_proj->elementSize();
+            q_ptr = qkv_proj->data();
+            k_ptr = q_ptr + q_dim * elem_size;
+            v_ptr = k_ptr + kv_dim * elem_size;
+        } else {
+            FullProjectedTensors projected = projectFullAttentionInputs(x_norm, seqlen, layer_idx);
+            q_ptr = projected.q_proj->data();
+            k_ptr = projected.k_proj->data();
+            v_ptr = projected.v_proj->data();
+        }
         q = scratch(_buf_scratch_d, {seqlen, _meta.nh, _meta.dh}, _meta.dtype);
         gate = scratch(_buf_scratch_c, {seqlen, _meta.nh * _meta.dh}, _meta.dtype);
         nvidia::full_attn_prep(
@@ -731,9 +872,9 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
             gate->data(),
             _full_k_cache[layer_idx]->data(),
             _full_v_cache[layer_idx]->data(),
-            projected.q_proj->data(),
-            projected.k_proj->data(),
-            projected.v_proj->data(),
+            q_ptr,
+            k_ptr,
+            v_ptr,
             _weights.full_attn_q_norm_w[layer_idx]->data(),
             _weights.full_attn_k_norm_w[layer_idx]->data(),
             _meta.dtype,
@@ -744,12 +885,14 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
             rotary_dim,
             start_pos,
             _meta.epsilon,
-            _meta.theta);
+            _meta.theta,
+            packed_stride);
         k = _full_k_cache[layer_idx]->slice(0, 0, start_pos + seqlen);
         v = _full_v_cache[layer_idx]->slice(0, 0, start_pos + seqlen);
     } else
 #endif
     {
+        FullProjectedTensors projected = projectFullAttentionInputs(x_norm, seqlen, layer_idx);
         const std::vector<float> q_proj_host = tensorToHostF32(projected.q_proj);
         const size_t nh_dh = _meta.nh * _meta.dh;
         std::vector<float> q_host(seqlen * nh_dh), gate_host(seqlen * nh_dh);
@@ -803,7 +946,6 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
 }
 
 tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos) {
-    FullProjectedTensors projected = projectFullAttentionInputs(x_norm, 1, layer_idx);
     const size_t rotary_dim = static_cast<size_t>(_meta.dh * _meta.partial_rotary_factor) & ~1ULL;
 
     tensor_t q, gate;
@@ -811,6 +953,29 @@ tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size
 
 #ifdef ENABLE_NVIDIA_API
     if (_device_type == WGINFER_DEVICE_NVIDIA) {
+        const std::byte *q_ptr = nullptr;
+        const std::byte *k_ptr = nullptr;
+        const std::byte *v_ptr = nullptr;
+        size_t packed_stride = 0;
+        if (tensor_t qkv_w = Tensor::joinRows({
+                _weights.full_attn_q_w[layer_idx],
+                _weights.full_attn_k_w[layer_idx],
+                _weights.full_attn_v_w[layer_idx]})) {
+            const size_t q_dim = _meta.nh * _meta.dh * 2;
+            const size_t kv_dim = _meta.nkvh * _meta.dh;
+            packed_stride = q_dim + 2 * kv_dim;
+            tensor_t qkv_proj = scratch(_buf_scratch_a, {1, packed_stride}, _meta.dtype);
+            ops::linear(qkv_proj, x_norm, qkv_w, nullptr);
+            const size_t elem_size = qkv_proj->elementSize();
+            q_ptr = qkv_proj->data();
+            k_ptr = q_ptr + q_dim * elem_size;
+            v_ptr = k_ptr + kv_dim * elem_size;
+        } else {
+            FullProjectedTensors projected = projectFullAttentionInputs(x_norm, 1, layer_idx);
+            q_ptr = projected.q_proj->data();
+            k_ptr = projected.k_proj->data();
+            v_ptr = projected.v_proj->data();
+        }
         q = scratch(_buf_scratch_d, {1, _meta.nh, _meta.dh}, _meta.dtype);
         gate = scratch(_buf_scratch_c, {1, _meta.nh * _meta.dh}, _meta.dtype);
         nvidia::full_attn_prep(
@@ -818,9 +983,9 @@ tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size
             gate->data(),
             _full_k_cache[layer_idx]->data(),
             _full_v_cache[layer_idx]->data(),
-            projected.q_proj->data(),
-            projected.k_proj->data(),
-            projected.v_proj->data(),
+            q_ptr,
+            k_ptr,
+            v_ptr,
             _weights.full_attn_q_norm_w[layer_idx]->data(),
             _weights.full_attn_k_norm_w[layer_idx]->data(),
             _meta.dtype,
@@ -831,10 +996,12 @@ tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size
             rotary_dim,
             start_pos,
             _meta.epsilon,
-            _meta.theta);
+            _meta.theta,
+            packed_stride);
     } else
 #endif
     {
+        FullProjectedTensors projected = projectFullAttentionInputs(x_norm, 1, layer_idx);
         const std::vector<float> q_proj_host = tensorToHostF32(projected.q_proj);
         const size_t nh_dh = _meta.nh * _meta.dh;
         std::vector<float> q_host(nh_dh), gate_host(nh_dh);
@@ -899,14 +1066,22 @@ tensor_t Model::applyFullAttentionGate(tensor_t attn_flat, tensor_t gate, size_t
 
 void Model::runMLPBlock(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t output_rows) const {
     const size_t seqlen = x->shape()[0];
-    tensor_t gate_proj = scratch(_buf_scratch_a, {seqlen, _meta.di}, _meta.dtype);
-    tensor_t up_proj = scratch(_buf_scratch_b, {seqlen, _meta.di}, _meta.dtype);
-    ops::linear(gate_proj, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
-    ops::linear(up_proj, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
-
-    ops::swiglu(gate_proj, gate_proj, up_proj);
+    tensor_t hidden;
+    if (tensor_t gate_up_w = Tensor::joinRows({_weights.mlp_gate_w[layer_idx], _weights.mlp_up_w[layer_idx]})) {
+        tensor_t gate_up = scratch(_buf_scratch_a, {seqlen, 2 * _meta.di}, _meta.dtype);
+        ops::linear(gate_up, x_norm, gate_up_w, nullptr);
+        hidden = scratch(_buf_scratch_b, {seqlen, _meta.di}, _meta.dtype);
+        ops::swiglu_packed(hidden, gate_up);
+    } else {
+        tensor_t gate_proj = scratch(_buf_scratch_a, {seqlen, _meta.di}, _meta.dtype);
+        tensor_t up_proj = scratch(_buf_scratch_b, {seqlen, _meta.di}, _meta.dtype);
+        ops::linear(gate_proj, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
+        ops::linear(up_proj, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
+        ops::swiglu(gate_proj, gate_proj, up_proj);
+        hidden = gate_proj;
+    }
     tensor_t mlp_out = scratch(_buf_scratch_c, {seqlen, _meta.hs}, _meta.dtype);
-    ops::linear(mlp_out, gate_proj, _weights.mlp_down_w[layer_idx], nullptr);
+    ops::linear(mlp_out, hidden, _weights.mlp_down_w[layer_idx], nullptr);
 
     if (layer_idx + 1 < _meta.nlayer) {
         ops::fused_add_rms_norm(x_norm, x, mlp_out, _weights.attn_norm_w[layer_idx + 1], _meta.epsilon);

@@ -396,6 +396,66 @@ class Qwen3_5:
 
         loaded = 0
         skipped = 0
+        packed_storages: dict[tuple[str, int], Tensor] = {}
+        torch_pack_dtypes = {
+            DataType.BF16: torch.bfloat16,
+            DataType.F16: torch.float16,
+            DataType.F32: torch.float32,
+        }
+        pack_dtype = self.meta.dtype
+        packed_specs: dict[str, tuple[str, str, int, int, int]] = {}
+        if self.device == DeviceType.NVIDIA and pack_dtype in torch_pack_dtypes:
+            di = int(self.meta.di)
+            full_q_rows = int(self.meta.nh) * int(self.meta.dh) * 2
+            full_kv_rows = int(self.meta.nkvh) * int(self.meta.dh)
+            full_total = full_q_rows + 2 * full_kv_rows
+            lin_key_dim = int(self.meta.linear_num_key_heads) * int(self.meta.linear_key_head_dim)
+            lin_val_dim = int(self.meta.linear_num_value_heads) * int(self.meta.linear_value_head_dim)
+            lin_qkv_rows = 2 * lin_key_dim + lin_val_dim
+            lin_z_rows = lin_val_dim
+            lin_ab_rows = int(self.meta.linear_num_value_heads)
+            lin_total = lin_qkv_rows + lin_z_rows + 2 * lin_ab_rows
+            packed_specs = {
+                "mlp.gate_proj.weight": ("mlp", "mlp_gate_w", 0, di, 2 * di),
+                "mlp.up_proj.weight": ("mlp", "mlp_up_w", di, 2 * di, 2 * di),
+                "self_attn.q_proj.weight": ("full_qkv", "full_attn_q_w", 0, full_q_rows, full_total),
+                "self_attn.k_proj.weight": (
+                    "full_qkv",
+                    "full_attn_k_w",
+                    full_q_rows,
+                    full_q_rows + full_kv_rows,
+                    full_total,
+                ),
+                "self_attn.v_proj.weight": (
+                    "full_qkv",
+                    "full_attn_v_w",
+                    full_q_rows + full_kv_rows,
+                    full_total,
+                    full_total,
+                ),
+                "linear_attn.in_proj_qkv.weight": ("lin_qkvzab", "linear_attn_qkv_w", 0, lin_qkv_rows, lin_total),
+                "linear_attn.in_proj_z.weight": (
+                    "lin_qkvzab",
+                    "linear_attn_z_w",
+                    lin_qkv_rows,
+                    lin_qkv_rows + lin_z_rows,
+                    lin_total,
+                ),
+                "linear_attn.in_proj_a.weight": (
+                    "lin_qkvzab",
+                    "linear_attn_a_w",
+                    lin_qkv_rows + lin_z_rows,
+                    lin_qkv_rows + lin_z_rows + lin_ab_rows,
+                    lin_total,
+                ),
+                "linear_attn.in_proj_b.weight": (
+                    "lin_qkvzab",
+                    "linear_attn_b_w",
+                    lin_qkv_rows + lin_z_rows + lin_ab_rows,
+                    lin_total,
+                    lin_total,
+                ),
+            }
 
         def set_global(name: str, tensor: torch.Tensor, *, add_one: bool = False) -> None:
             self.runtime_model.set_weight(name, self._runtime_tensor_from_torch(tensor, add_one=add_one))
@@ -450,6 +510,26 @@ class Qwen3_5:
 
                 suffix = ".".join(parts[4:])
                 add_one = self._runtime_norm_weight_needs_offset(key)
+
+                if suffix in packed_specs:
+                    group, weight_name, start, end, total_rows = packed_specs[suffix]
+                    key_group = (group, layer_idx)
+                    if key_group not in packed_storages:
+                        packed_storages[key_group] = Tensor(
+                            shape=[total_rows, int(self.meta.hs)],
+                            dtype=pack_dtype,
+                            device=self.device,
+                        )
+                    view = packed_storages[key_group].slice(0, start, end)
+                    if tuple(tensor.shape) != tuple(view.shape()):
+                        raise ValueError(
+                            f"Invalid {suffix} shape in layer {layer_idx}: {tuple(tensor.shape)} != {tuple(view.shape())}"
+                        )
+                    host = tensor.detach().cpu().to(dtype=torch_pack_dtypes[pack_dtype]).contiguous()
+                    view.load(host.data_ptr())
+                    self.runtime_model.set_layer_weight(weight_name, layer_idx, view)
+                    loaded += 1
+                    continue
 
                 if suffix == "input_layernorm.weight":
                     set_layer("attn_norm_w", layer_idx, tensor, add_one=add_one)

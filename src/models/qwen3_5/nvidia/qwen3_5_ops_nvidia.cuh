@@ -44,6 +44,46 @@ void full_attn_prep(
     size_t start_pos,
     float eps,
     float theta,
+    size_t packed_qkv_stride = 0,
+    wginferStream_t stream = nullptr);
+
+void split_linear_qkvzab(
+    std::byte *qkv_out,
+    std::byte *z_out,
+    std::byte *a_out,
+    std::byte *b_out,
+    const std::byte *packed,
+    wginferDataType_t dtype,
+    size_t seqlen,
+    size_t qkv_dim,
+    size_t z_dim,
+    size_t a_dim,
+    size_t b_dim,
+    wginferStream_t stream = nullptr);
+
+void linear_attn_decode_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_cur,
+    const std::byte *a_cur,
+    const std::byte *b_cur,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    float eps,
+    float q_scale,
     wginferStream_t stream = nullptr);
 
 } // namespace wginfer::models::qwen3_5::nvidia
