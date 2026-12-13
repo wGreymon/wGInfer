@@ -17,30 +17,31 @@ __global__ void mul_sigmoid_kernel(T *out, const T *in, const T *gate, size_t to
 }
 
 template <typename T>
-void launch_mul_sigmoid(std::byte *out, const std::byte *in, const std::byte *gate, size_t total) {
+void launch_mul_sigmoid(std::byte *out, const std::byte *in, const std::byte *gate, size_t total, wginferStream_t stream) {
     constexpr int block_size = 256;
     const int grid_size = static_cast<int>(CEIL(total, static_cast<size_t>(block_size)));
-    mul_sigmoid_kernel<T><<<grid_size, block_size>>>(reinterpret_cast<T *>(out), reinterpret_cast<const T *>(in), reinterpret_cast<const T *>(gate), total);
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    mul_sigmoid_kernel<T><<<grid_size, block_size, 0, cuda_stream>>>(reinterpret_cast<T *>(out), reinterpret_cast<const T *>(in), reinterpret_cast<const T *>(gate), total);
 }
 
 } // namespace
 
 namespace wginfer::ops::nvidia {
 
-void mul_sigmoid(std::byte *out, const std::byte *in, const std::byte *gate, wginferDataType_t dtype, size_t M, size_t N) {
+void mul_sigmoid(std::byte *out, const std::byte *in, const std::byte *gate, wginferDataType_t dtype, size_t M, size_t N, wginferStream_t stream) {
     const size_t total = M * N;
     if (total == 0) {
         return;
     }
     switch (dtype) {
     case WGINFER_DTYPE_F32:
-        launch_mul_sigmoid<float>(out, in, gate, total);
+        launch_mul_sigmoid<float>(out, in, gate, total, stream);
         break;
     case WGINFER_DTYPE_F16:
-        launch_mul_sigmoid<half>(out, in, gate, total);
+        launch_mul_sigmoid<half>(out, in, gate, total, stream);
         break;
     case WGINFER_DTYPE_BF16:
-        launch_mul_sigmoid<__nv_bfloat16>(out, in, gate, total);
+        launch_mul_sigmoid<__nv_bfloat16>(out, in, gate, total, stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);

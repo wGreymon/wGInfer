@@ -168,6 +168,12 @@ Model::Model(
     _weights.linear_attn_dt_bias.resize(_meta.nlayer);
     _weights.linear_attn_a_log.resize(_meta.nlayer);
     _weights.linear_attn_conv_w.resize(_meta.nlayer);
+
+#ifdef ENABLE_NVIDIA_API
+    if (_device_type == WGINFER_DEVICE_NVIDIA) {
+        _decode_graph = create_nvidia_decode_graph(_device_id);
+    }
+#endif
 }
 
 tensor_t Model::makeTensor(const std::vector<size_t> &shape, wginferDataType_t dtype) const {
@@ -318,6 +324,10 @@ const ModelWeights &Model::weights() const {
 }
 
 void Model::setWeight(const std::string &name, tensor_t tensor) {
+    _graph_needs_sync_from_default = true;
+    if (_decode_graph) {
+        _decode_graph->invalidate();
+    }
     if (name == "in_embed") {
         _weights.in_embed = tensor;
         if (_meta.tie_word_embeddings && !_weights.out_embed) {
@@ -338,6 +348,10 @@ void Model::setWeight(const std::string &name, tensor_t tensor) {
 
 void Model::setLayerWeight(const std::string &name, size_t layer_idx, tensor_t tensor) {
     CHECK_ARGUMENT(layer_idx < _meta.nlayer, "Qwen3.5 layer_idx out of range");
+    _graph_needs_sync_from_default = true;
+    if (_decode_graph) {
+        _decode_graph->invalidate();
+    }
     if (name == "attn_norm_w") {
         _weights.attn_norm_w.at(layer_idx) = tensor;
     } else if (name == "mlp_norm_w") {
@@ -385,12 +399,14 @@ void Model::setLayerWeight(const std::string &name, size_t layer_idx, tensor_t t
 
 void Model::reset_cache() {
     _cache_len = 0;
+    _graph_needs_sync_from_default = true;
     for (size_t i = 0; i < _meta.nlayer; ++i) {
         _linear_qkv_history_rows[i] = 0;
     }
 }
 
 Model::~Model() {
+    _decode_graph.reset();
     for (auto &t : _linear_qkv_history_gpu) t = nullptr;
     for (auto &t : _linear_recurrent_state) t = nullptr;
     for (auto &t : _full_k_cache) t = nullptr;
@@ -472,6 +488,7 @@ void Model::ensureFullAttentionCacheCapacity(
     _full_k_cache[layer_idx] = std::move(new_k_cache);
     _full_v_cache[layer_idx] = std::move(new_v_cache);
     _full_cache_capacity[layer_idx] = new_capacity;
+    _graph_needs_sync_from_default = true;
 }
 
 LinearPreparedTensors Model::prepareLinearInputs(
@@ -1099,6 +1116,7 @@ void Model::runMLPBlock(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t ou
 }
 
 tensor_t Model::prefillLogits(const int64_t *token_ids, size_t ntoken, size_t output_rows) {
+    _graph_needs_sync_from_default = true;
     tensor_t input_ids = scratch(_buf_input_ids, {ntoken}, WGINFER_DTYPE_I64);
     input_ids->load(token_ids);
     tensor_t x = scratch(_buf_x, {ntoken, _meta.hs}, _meta.dtype);
@@ -1129,6 +1147,7 @@ void Model::prefillDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, s
 }
 
 tensor_t Model::decodeOneTokenLogits(int64_t token_id) {
+    _graph_needs_sync_from_default = true;
     tensor_t input_ids = scratch(_buf_input_ids, {1}, WGINFER_DTYPE_I64);
     input_ids->load(&token_id);
     tensor_t x = scratch(_buf_x, {1, _meta.hs}, _meta.dtype);
@@ -1202,6 +1221,32 @@ int64_t Model::infer(
     CHECK_ARGUMENT(ntoken > 0, "Qwen3.5 infer: ntoken must be positive");
     wginfer::core::context().setDevice(_device_type, _device_id);
 
+    const bool greedy =
+        (top_k == 1) &&
+        (top_p >= 1.0f) &&
+        (std::abs(temperature - 1.0f) < 1e-6f);
+    if (greedy && _cache_len > 0 && ntoken == 1 && _decode_graph != nullptr) {
+        for (size_t i = 0; i < _meta.nlayer; ++i) {
+            if (_layer_types[i] == LayerType::FullAttention) {
+                ensureFullAttentionCacheCapacity(i, _cache_len + 1, _cache_len);
+            }
+        }
+        if (auto next = _decode_graph->try_infer_greedy(
+                _meta,
+                _layer_types,
+                _weights,
+                _full_k_cache,
+                _full_v_cache,
+                _linear_recurrent_state,
+                _linear_qkv_history_gpu,
+                token_ids[0],
+                _cache_len,
+                _graph_needs_sync_from_default)) {
+            _cache_len += 1;
+            return *next;
+        }
+    }
+
     tensor_t logits;
     if (_cache_len == 0) {
         logits = prefillLogits(token_ids, ntoken, 1);
@@ -1216,10 +1261,6 @@ int64_t Model::infer(
         }
     }
 
-    const bool greedy =
-        (top_k == 1) &&
-        (top_p >= 1.0f) &&
-        (std::abs(temperature - 1.0f) < 1e-6f);
     if (greedy) {
         return greedyNextToken(logits);
     }

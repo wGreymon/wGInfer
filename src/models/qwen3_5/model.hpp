@@ -1,5 +1,6 @@
 #pragma once
 
+#include "decode_graph.hpp"
 #include "../../ops/add/op.hpp"
 #include "../../ops/argmax/op.hpp"
 #include "../../ops/causal_conv1d/op.hpp"
@@ -18,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -119,6 +121,8 @@ private:
     std::vector<tensor_t> _linear_recurrent_state;
     std::vector<tensor_t> _linear_qkv_history_gpu;
     std::vector<size_t> _linear_qkv_history_rows;
+    std::unique_ptr<DecodeGraph> _decode_graph;
+    bool _graph_needs_sync_from_default = true;
 
     mutable TensorBuffer _buf_input_ids;
     mutable TensorBuffer _buf_x;

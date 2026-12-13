@@ -75,10 +75,12 @@ void launch_gated_rms_norm(
     const std::byte *weight,
     size_t M,
     size_t N,
-    float eps) {
+    float eps,
+    wginferStream_t stream) {
     constexpr int block_size = 256;
     const int grid_size = static_cast<int>(M);
-    gated_rms_norm_kernel<T><<<grid_size, block_size>>>(
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    gated_rms_norm_kernel<T><<<grid_size, block_size, 0, cuda_stream>>>(
         reinterpret_cast<T *>(out),
         reinterpret_cast<const T *>(in),
         reinterpret_cast<const T *>(gate),
@@ -100,20 +102,21 @@ void gated_rms_norm(
     wginferDataType_t dtype,
     size_t M,
     size_t N,
-    float eps) {
+    float eps,
+    wginferStream_t stream) {
     if (M == 0 || N == 0) {
         return;
     }
 
     switch (dtype) {
     case WGINFER_DTYPE_F32:
-        launch_gated_rms_norm<float>(out, in, gate, weight, M, N, eps);
+        launch_gated_rms_norm<float>(out, in, gate, weight, M, N, eps, stream);
         break;
     case WGINFER_DTYPE_F16:
-        launch_gated_rms_norm<half>(out, in, gate, weight, M, N, eps);
+        launch_gated_rms_norm<half>(out, in, gate, weight, M, N, eps, stream);
         break;
     case WGINFER_DTYPE_BF16:
-        launch_gated_rms_norm<__nv_bfloat16>(out, in, gate, weight, M, N, eps);
+        launch_gated_rms_norm<__nv_bfloat16>(out, in, gate, weight, M, N, eps, stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);

@@ -114,7 +114,7 @@ __device__ __forceinline__ float block_reduce_sum(float val) {
 }
 
 template <typename T>
-__global__ void full_attn_prep_kernel(
+__device__ __forceinline__ void full_attn_prep_head(
     T *__restrict__ q_out,
     T *__restrict__ gate_out,
     T *__restrict__ k_cache,
@@ -124,7 +124,8 @@ __global__ void full_attn_prep_kernel(
     const T *__restrict__ v_proj,
     const T *__restrict__ q_norm_w,
     const T *__restrict__ k_norm_w,
-    size_t seqlen,
+    size_t seq,
+    size_t h,
     size_t nh,
     size_t nkvh,
     size_t dh,
@@ -133,16 +134,8 @@ __global__ void full_attn_prep_kernel(
     float eps,
     float theta,
     size_t packed_qkv_stride) {
-    const size_t total_heads = nh + nkvh;
-    const size_t bid = static_cast<size_t>(blockIdx.x);
-    if (bid >= seqlen * total_heads) {
-        return;
-    }
-
     extern __shared__ float norm_smem[];
 
-    const size_t seq = bid / total_heads;
-    const size_t h = bid % total_heads;
     const size_t tid = static_cast<size_t>(threadIdx.x);
     const size_t half = rotary_dim / 2;
     const float pos = static_cast<float>(start_pos + seq);
@@ -209,6 +202,63 @@ __global__ void full_attn_prep_kernel(
     for (size_t j = rotary_dim + tid; j < dh; j += static_cast<size_t>(blockDim.x)) {
         rope_dst[j] = from_float<T>(norm_smem[j]);
     }
+}
+
+template <typename T>
+__global__ void full_attn_prep_kernel(
+    T *__restrict__ q_out,
+    T *__restrict__ gate_out,
+    T *__restrict__ k_cache,
+    T *__restrict__ v_cache,
+    const T *__restrict__ q_proj,
+    const T *__restrict__ k_proj,
+    const T *__restrict__ v_proj,
+    const T *__restrict__ q_norm_w,
+    const T *__restrict__ k_norm_w,
+    size_t seqlen,
+    size_t nh,
+    size_t nkvh,
+    size_t dh,
+    size_t rotary_dim,
+    size_t start_pos,
+    float eps,
+    float theta,
+    size_t packed_qkv_stride) {
+    const size_t total_heads = nh + nkvh;
+    const size_t bid = static_cast<size_t>(blockIdx.x);
+    if (bid >= seqlen * total_heads) {
+        return;
+    }
+    full_attn_prep_head<T>(
+        q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+        bid / total_heads, bid % total_heads, nh, nkvh, dh, rotary_dim, start_pos, eps, theta, packed_qkv_stride);
+}
+
+template <typename T>
+__global__ void full_attn_prep_decode_device_kernel(
+    T *__restrict__ q_out,
+    T *__restrict__ gate_out,
+    T *__restrict__ k_cache,
+    T *__restrict__ v_cache,
+    const T *__restrict__ q_proj,
+    const T *__restrict__ k_proj,
+    const T *__restrict__ v_proj,
+    const T *__restrict__ q_norm_w,
+    const T *__restrict__ k_norm_w,
+    size_t nh,
+    size_t nkvh,
+    size_t dh,
+    size_t rotary_dim,
+    const size_t *start_pos_ptr,
+    float eps,
+    float theta) {
+    const size_t h = static_cast<size_t>(blockIdx.x);
+    if (h >= nh + nkvh) {
+        return;
+    }
+    full_attn_prep_head<T>(
+        q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+        0, h, nh, nkvh, dh, rotary_dim, *start_pos_ptr, eps, theta, 0);
 }
 
 template <typename T>
@@ -298,6 +348,47 @@ void launch_full_attn_prep(
         eps,
         theta,
         packed_qkv_stride);
+}
+
+template <typename T>
+void launch_full_attn_prep_decode_device(
+    std::byte *q_out,
+    std::byte *gate_out,
+    std::byte *k_cache,
+    std::byte *v_cache,
+    const std::byte *q_proj,
+    const std::byte *k_proj,
+    const std::byte *v_proj,
+    const std::byte *q_norm_w,
+    const std::byte *k_norm_w,
+    size_t nh,
+    size_t nkvh,
+    size_t dh,
+    size_t rotary_dim,
+    const size_t *start_pos_ptr,
+    float eps,
+    float theta,
+    cudaStream_t stream) {
+    constexpr int kBlock = 256;
+    const int grid = static_cast<int>(nh + nkvh);
+    const size_t smem_bytes = dh * sizeof(float);
+    full_attn_prep_decode_device_kernel<T><<<grid, kBlock, smem_bytes, stream>>>(
+        reinterpret_cast<T *>(q_out),
+        reinterpret_cast<T *>(gate_out),
+        reinterpret_cast<T *>(k_cache),
+        reinterpret_cast<T *>(v_cache),
+        reinterpret_cast<const T *>(q_proj),
+        reinterpret_cast<const T *>(k_proj),
+        reinterpret_cast<const T *>(v_proj),
+        reinterpret_cast<const T *>(q_norm_w),
+        reinterpret_cast<const T *>(k_norm_w),
+        nh,
+        nkvh,
+        dh,
+        rotary_dim,
+        start_pos_ptr,
+        eps,
+        theta);
 }
 
 template <typename T>
@@ -617,6 +708,51 @@ void full_attn_prep(
         launch_full_attn_prep<__nv_bfloat16>(
             q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
             seqlen, nh, nkvh, dh, rotary_dim, start_pos, eps, theta, packed_qkv_stride, cuda_stream);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void full_attn_prep_decode_device(
+    std::byte *q_out,
+    std::byte *gate_out,
+    std::byte *k_cache,
+    std::byte *v_cache,
+    const std::byte *q_proj,
+    const std::byte *k_proj,
+    const std::byte *v_proj,
+    const std::byte *q_norm_w,
+    const std::byte *k_norm_w,
+    wginferDataType_t dtype,
+    size_t nh,
+    size_t nkvh,
+    size_t dh,
+    size_t rotary_dim,
+    const size_t *start_pos_ptr,
+    float eps,
+    float theta,
+    wginferStream_t stream) {
+    if ((nh == 0 && nkvh == 0) || dh == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    switch (dtype) {
+    case WGINFER_DTYPE_F32:
+        launch_full_attn_prep_decode_device<float>(
+            q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+            nh, nkvh, dh, rotary_dim, start_pos_ptr, eps, theta, cuda_stream);
+        break;
+    case WGINFER_DTYPE_F16:
+        launch_full_attn_prep_decode_device<half>(
+            q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+            nh, nkvh, dh, rotary_dim, start_pos_ptr, eps, theta, cuda_stream);
+        break;
+    case WGINFER_DTYPE_BF16:
+        launch_full_attn_prep_decode_device<__nv_bfloat16>(
+            q_out, gate_out, k_cache, v_cache, q_proj, k_proj, v_proj, q_norm_w, k_norm_w,
+            nh, nkvh, dh, rotary_dim, start_pos_ptr, eps, theta, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);

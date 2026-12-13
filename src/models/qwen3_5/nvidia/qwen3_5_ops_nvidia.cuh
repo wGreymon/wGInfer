@@ -47,6 +47,26 @@ void full_attn_prep(
     size_t packed_qkv_stride = 0,
     wginferStream_t stream = nullptr);
 
+void full_attn_prep_decode_device(
+    std::byte *q_out,
+    std::byte *gate_out,
+    std::byte *k_cache,
+    std::byte *v_cache,
+    const std::byte *q_proj,
+    const std::byte *k_proj,
+    const std::byte *v_proj,
+    const std::byte *q_norm_w,
+    const std::byte *k_norm_w,
+    wginferDataType_t dtype,
+    size_t nh,
+    size_t nkvh,
+    size_t dh,
+    size_t rotary_dim,
+    const size_t *start_pos_ptr,
+    float eps,
+    float theta,
+    wginferStream_t stream = nullptr);
+
 void split_linear_qkvzab(
     std::byte *qkv_out,
     std::byte *z_out,

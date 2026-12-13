@@ -13,5 +13,6 @@ void gated_rms_norm(
     wginferDataType_t dtype,
     size_t M,
     size_t N,
-    float eps);
+    float eps,
+    wginferStream_t stream = nullptr);
 }
