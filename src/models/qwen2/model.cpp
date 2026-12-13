@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "../common/sampling.hpp"
 #include "../../core/wginfer_core.hpp"
 #include "../../device/runtime_api.hpp"
 #include "../../utils.hpp"
@@ -6,9 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
-#include <numeric>
-#include <random>
 #include <vector>
 
 namespace wginfer::models::qwen2 {
@@ -36,128 +34,6 @@ tensor_t token_rows(const tensor_t &tensor, const KVWriteRun &run) {
 tensor_t optional_bias(const tensor_t &bias) {
     // Qwen2 accepts both a missing weight and a zero-element tensor for an omitted bias.
     return bias && bias->numel() == 0 ? nullptr : bias;
-}
-
-int64_t argmax_host(const std::vector<float> &vals) {
-    ASSERT(!vals.empty(), "argmax_host: input must not be empty");
-    size_t best = 0;
-    for (size_t i = 1; i < vals.size(); ++i) {
-        if (vals[i] > vals[best]) {
-            best = i;
-        }
-    }
-    return static_cast<int64_t>(best);
-}
-
-std::vector<float> logits_to_host_f32(tensor_t logits, const WginferRuntimeAPI *api) {
-    const size_t n = logits->numel();
-    const wginferMemcpyKind_t copy_kind =
-        (logits->deviceType() == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H;
-    std::vector<float> out(n);
-    switch (logits->dtype()) {
-    case WGINFER_DTYPE_F32: {
-        api->memcpy_sync(out.data(), logits->data(), n * sizeof(float), copy_kind);
-        break;
-    }
-    case WGINFER_DTYPE_F16: {
-        std::vector<wginfer::fp16_t> tmp(n);
-        api->memcpy_sync(tmp.data(), logits->data(), n * sizeof(wginfer::fp16_t), copy_kind);
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = wginfer::utils::cast<float>(tmp[i]);
-        }
-        break;
-    }
-    case WGINFER_DTYPE_BF16: {
-        std::vector<wginfer::bf16_t> tmp(n);
-        api->memcpy_sync(tmp.data(), logits->data(), n * sizeof(wginfer::bf16_t), copy_kind);
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = wginfer::utils::cast<float>(tmp[i]);
-        }
-        break;
-    }
-    default:
-        EXCEPTION_UNSUPPORTED_DATATYPE(logits->dtype());
-    }
-    return out;
-}
-
-int64_t sample_from_logits(
-    const std::vector<float> &logits,
-    int top_k,
-    float top_p,
-    float temperature) {
-    ASSERT(!logits.empty(), "sample_from_logits: logits must not be empty");
-
-    if (temperature <= 0.0f) {
-        return argmax_host(logits);
-    }
-
-    const size_t vocab = logits.size();
-    if (top_k <= 0 || top_k > static_cast<int>(vocab)) {
-        top_k = static_cast<int>(vocab);
-    }
-    if (top_p <= 0.0f || top_p > 1.0f) {
-        top_p = 1.0f;
-    }
-
-    if (top_k == 1 && top_p >= 1.0f) {
-        return argmax_host(logits);
-    }
-
-    std::vector<int> idx(vocab);
-    std::iota(idx.begin(), idx.end(), 0);
-    auto by_logit_desc = [&logits](int a, int b) { return logits[a] > logits[b]; };
-    // 对idx根据logit的值进行排序，a和b是idx中的元素
-    if (top_k < static_cast<int>(vocab)) {
-        //  [first, last) 范围里挑选出“应该排在最前面的那一批元素”，把它们放进 [first, middle)，
-        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(), by_logit_desc);
-        idx.resize(top_k);
-    } else {
-        std::sort(idx.begin(), idx.end(), by_logit_desc);
-    }
-
-    // temperature < 1时，分数差距被放大，分布更尖；>1时，分数差距被缩小，分布更平
-    const float inv_temp = 1.0f / temperature;
-    float max_scaled = -std::numeric_limits<float>::infinity();
-    for (int i : idx) {
-        max_scaled = std::max(max_scaled, logits[i] * inv_temp);
-    }
-
-    // 用softmax将logits[i]从原始分数映射成可采样权重
-    std::vector<double> probs(idx.size(), 0.0);
-    double total = 0.0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        double p = std::exp(static_cast<double>(logits[idx[i]] * inv_temp - max_scaled));
-        if (!std::isfinite(p) || p < 0.0) {
-            p = 0.0;
-        }
-        probs[i] = p;
-        total += p;
-    }
-    if (total <= 0.0) {
-        return static_cast<int64_t>(idx.front());
-    }
-
-    if (top_p < 1.0f) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i] / total;
-            keep = i + 1;
-            if (cum >= static_cast<double>(top_p)) {
-                break;
-            }
-        }
-        keep = std::max<size_t>(keep, 1);
-        idx.resize(keep);
-        probs.resize(keep);
-    }
-
-    thread_local std::mt19937 rng(std::random_device{}());
-    // 根据一组权重，按概率随机返回某个整数下标。
-    std::discrete_distribution<int> dist(probs.begin(), probs.end());
-    int chosen = dist(rng);
-    return static_cast<int64_t>(idx[static_cast<size_t>(chosen)]);
 }
 
 } // namespace
@@ -480,8 +356,8 @@ int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, 
 
     // Sampling path: read last-step logits to host and apply top-k/top-p/temperature.
     const WginferRuntimeAPI *api = wginfer::core::context().runtime().api();
-    std::vector<float> host_logits = logits_to_host_f32(last_logits, api);
-    return sample_from_logits(host_logits, top_k, top_p, temperature);
+    std::vector<float> host_logits = models::tensor_to_host_f32(last_logits, api);
+    return models::sample_from_logits(host_logits, top_k, top_p, temperature);
 }
 
 } // namespace wginfer::models::qwen2

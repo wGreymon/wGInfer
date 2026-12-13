@@ -1,32 +1,10 @@
 #include "linear_attn_qkv_nvidia.cuh"
 
 #include "../../../utils.hpp"
+#include "../../../utils/cuda_reduce.cuh"
 #include "../../../utils/gpu_utils.hpp"
 
 namespace {
-
-template <const int BLOCK_SIZE = 256>
-__device__ __forceinline__ float block_reduce_sum(float val) {
-    constexpr int warps = (BLOCK_SIZE + 31) / 32;
-    const int lane_id = threadIdx.x % 32;
-    __shared__ float smem[warps];
-
-#pragma unroll
-    for (int stride = 16; stride > 0; stride >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, stride);
-    }
-    if (lane_id == 0) {
-        smem[threadIdx.x / 32] = val;
-    }
-    __syncthreads();
-
-    float lane_val = lane_id < warps ? smem[lane_id] : 0.0f;
-#pragma unroll
-    for (int stride = 16; stride > 0; stride >>= 1) {
-        lane_val += __shfl_xor_sync(0xffffffff, lane_val, stride);
-    }
-    return lane_val;
-}
 
 template <typename T>
 __global__ void prepare_qk_kernel(
@@ -58,9 +36,8 @@ __global__ void prepare_qk_kernel(
         k_sum_sq += kv * kv;
     }
 
-    q_sum_sq = block_reduce_sum<256>(q_sum_sq);
-    __syncthreads();
-    k_sum_sq = block_reduce_sum<256>(k_sum_sq);
+    q_sum_sq = wginfer::cuda::block_reduce_sum<256>(q_sum_sq);
+    k_sum_sq = wginfer::cuda::block_reduce_sum<256>(k_sum_sq);
     const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + eps);
     const float k_inv_norm = rsqrtf(k_sum_sq + eps);
 

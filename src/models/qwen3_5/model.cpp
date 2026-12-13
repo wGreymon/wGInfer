@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "../common/sampling.hpp"
 
 #include "../../core/wginfer_core.hpp"
 #include "../../utils.hpp"
@@ -12,9 +13,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <numeric>
-#include <random>
 #include <utility>
 #include <vector>
 
@@ -24,104 +22,6 @@ namespace {
 
 bool is_supported_layer_type(LayerType layer_type) {
     return layer_type == LayerType::LinearAttention || layer_type == LayerType::FullAttention;
-}
-
-int64_t argmax_host(const std::vector<float> &vals) {
-    ASSERT(!vals.empty(), "argmax_host: input must not be empty");
-    size_t best = 0;
-    for (size_t i = 1; i < vals.size(); ++i) {
-        if (vals[i] > vals[best]) {
-            best = i;
-        }
-    }
-    return static_cast<int64_t>(best);
-}
-
-std::vector<float> sample_logits_to_probs(
-    const std::vector<float> &logits,
-    std::vector<int> &indices,
-    int top_k,
-    float top_p,
-    float temperature) {
-    const size_t vocab = logits.size();
-    if (top_k <= 0 || top_k > static_cast<int>(vocab)) {
-        top_k = static_cast<int>(vocab);
-    }
-    if (top_p <= 0.0f || top_p > 1.0f) {
-        top_p = 1.0f;
-    }
-
-    indices.resize(vocab);
-    std::iota(indices.begin(), indices.end(), 0);
-    auto by_logit_desc = [&logits](int a, int b) { return logits[a] > logits[b]; };
-    if (top_k < static_cast<int>(vocab)) {
-        std::partial_sort(indices.begin(), indices.begin() + top_k, indices.end(), by_logit_desc);
-        indices.resize(top_k);
-    } else {
-        std::sort(indices.begin(), indices.end(), by_logit_desc);
-    }
-
-    const float inv_temp = 1.0f / temperature;
-    float max_scaled = -std::numeric_limits<float>::infinity();
-    for (int idx : indices) {
-        max_scaled = std::max(max_scaled, logits[idx] * inv_temp);
-    }
-
-    std::vector<float> probs(indices.size(), 0.0f);
-    float total = 0.0f;
-    for (size_t i = 0; i < indices.size(); ++i) {
-        float p = std::exp(logits[indices[i]] * inv_temp - max_scaled);
-        if (!std::isfinite(p) || p < 0.0f) {
-            p = 0.0f;
-        }
-        probs[i] = p;
-        total += p;
-    }
-    if (total <= 0.0f) {
-        probs.assign(indices.size(), 0.0f);
-        probs.front() = 1.0f;
-        return probs;
-    }
-
-    if (top_p < 1.0f) {
-        float cumulative = 0.0f;
-        size_t keep = 0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cumulative += probs[i] / total;
-            keep = i + 1;
-            if (cumulative >= top_p) {
-                break;
-            }
-        }
-        keep = std::max<size_t>(keep, 1);
-        indices.resize(keep);
-        probs.resize(keep);
-    }
-
-    return probs;
-}
-
-int64_t sample_from_logits(
-    const std::vector<float> &logits,
-    int top_k,
-    float top_p,
-    float temperature) {
-    ASSERT(!logits.empty(), "sample_from_logits: logits must not be empty");
-    if (temperature <= 0.0f) {
-        return argmax_host(logits);
-    }
-
-    if (top_k == 1 && top_p >= 1.0f && std::abs(temperature - 1.0f) < 1e-6f) {
-        return argmax_host(logits);
-    }
-
-    std::vector<int> indices;
-    std::vector<float> probs = sample_logits_to_probs(logits, indices, top_k, top_p, temperature);
-
-    thread_local std::mt19937 rng(std::random_device{}());
-    std::discrete_distribution<int> dist(probs.begin(), probs.end());
-    const int chosen = dist(rng);
-    return static_cast<int64_t>(indices[static_cast<size_t>(chosen)]);
 }
 
 } // namespace
@@ -189,44 +89,7 @@ std::vector<float> Model::tensorToHostF32(tensor_t tensor) const {
     ASSERT(tensor != nullptr, "tensorToHostF32: tensor must not be null");
     wginfer::core::context().setDevice(_device_type, _device_id);
     const WginferRuntimeAPI *api = wginfer::core::context().runtime().api();
-
-    const size_t n = tensor->numel();
-    std::vector<float> out(n, 0.0f);
-    switch (tensor->dtype()) {
-    case WGINFER_DTYPE_F32:
-        api->memcpy_sync(
-            out.data(),
-            tensor->data(),
-            n * sizeof(float),
-            (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H);
-        return out;
-    case WGINFER_DTYPE_F16: {
-        std::vector<wginfer::fp16_t> tmp(n);
-        api->memcpy_sync(
-            tmp.data(),
-            tensor->data(),
-            n * sizeof(wginfer::fp16_t),
-            (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H);
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = wginfer::utils::cast<float>(tmp[i]);
-        }
-        return out;
-    }
-    case WGINFER_DTYPE_BF16: {
-        std::vector<wginfer::bf16_t> tmp(n);
-        api->memcpy_sync(
-            tmp.data(),
-            tensor->data(),
-            n * sizeof(wginfer::bf16_t),
-            (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H);
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = wginfer::utils::cast<float>(tmp[i]);
-        }
-        return out;
-    }
-    default:
-        EXCEPTION_UNSUPPORTED_DATATYPE(tensor->dtype());
-    }
+    return models::tensor_to_host_f32(tensor, api);
 }
 
 tensor_t Model::hostF32ToTensor(
@@ -1335,7 +1198,7 @@ int64_t Model::infer(
     }
 
     tensor_t last_logits = logits->slice(0, logits->shape()[0] - 1, logits->shape()[0])->view({_meta.voc});
-    return sample_from_logits(tensorToHostF32(last_logits), top_k, top_p, temperature);
+    return models::sample_from_logits(tensorToHostF32(last_logits), top_k, top_p, temperature);
 }
 
 } // namespace wginfer::models::qwen3_5

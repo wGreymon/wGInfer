@@ -1,5 +1,6 @@
 #include "../decode_graph.hpp"
 #include "../model.hpp"
+#include "../../common/nvidia/decode_graph_utils.cuh"
 #include "qwen3_5_ops_nvidia.cuh"
 
 #include "../../../core/context/context.hpp"
@@ -11,6 +12,7 @@
 #include "../../../ops/rms_norm/nvidia/rms_norm_nvidia.cuh"
 #include "../../../ops/self_attention/nvidia/self_attention_nvidia.cuh"
 #include "../../../ops/swiglu/nvidia/swiglu_nvidia.cuh"
+#include "../../../utils/cuda_reduce.cuh"
 #include "../../../utils/gpu_utils.hpp"
 
 #include <cuda_runtime.h>
@@ -28,35 +30,19 @@ namespace wginfer::models::qwen3_5 {
 
 namespace {
 
-constexpr size_t kMaxDecodeSplits = 128;
+using wginfer::models::nvidia::CaptureGuard;
+using wginfer::models::nvidia::cuda_graph_disabled;
+using wginfer::models::nvidia::float_bits;
+using wginfer::models::nvidia::kMaxDecodeSplits;
+using wginfer::models::nvidia::valid_tensor_1d;
+using wginfer::models::nvidia::valid_tensor_2d;
+using wginfer::models::nvidia::valid_tensor_3d;
 
 struct DecodeStepMeta {
     int64_t token_id;
     size_t start_pos;
     size_t total_len;
 };
-
-__device__ __forceinline__ float block_reduce_sum_256(float sum_sq, float *s_warp) {
-    constexpr int kWarps = 256 / 32;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
-    }
-    if (lane == 0) {
-        s_warp[warp] = sum_sq;
-    }
-    __syncthreads();
-
-    float total_sq = (lane < kWarps) ? s_warp[lane] : 0.0f;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        total_sq += __shfl_xor_sync(0xffffffff, total_sq, off);
-    }
-    return total_sq;
-}
 
 template <typename T>
 __global__ void decode_entry_embed_rms_norm_kernel(
@@ -70,11 +56,9 @@ __global__ void decode_entry_embed_rms_norm_kernel(
     float eps) {
     static_assert(sizeof(DecodeStepMeta) == 3 * sizeof(uint64_t));
     constexpr int kBlock = 256;
-    constexpr int kWarps = kBlock / 32;
     const int tid = static_cast<int>(threadIdx.x);
 
     __shared__ int64_t s_token_id;
-    __shared__ float s_warp[kWarps];
 
     if (meta_src != nullptr) {
         if (tid < 3) {
@@ -123,7 +107,7 @@ __global__ void decode_entry_embed_rms_norm_kernel(
                     sum_sq += v * v;
                 }
             }
-            const float total_sq = block_reduce_sum_256(sum_sq, s_warp);
+            const float total_sq = wginfer::cuda::block_reduce_sum<kBlock>(sum_sq);
             const float inv_rms = rsqrtf(total_sq / static_cast<float>(hs) + eps);
 
             if (static_cast<size_t>(tid) < num_packs) {
@@ -148,7 +132,7 @@ __global__ void decode_entry_embed_rms_norm_kernel(
                     sum_sq += v * v;
                 }
             }
-            const float total_sq = block_reduce_sum_256(sum_sq, s_warp);
+            const float total_sq = wginfer::cuda::block_reduce_sum<kBlock>(sum_sq);
             const float inv_rms = rsqrtf(total_sq / static_cast<float>(hs) + eps);
 
             for (size_t p = tid; p < num_packs; p += kBlock) {
@@ -172,7 +156,7 @@ __global__ void decode_entry_embed_rms_norm_kernel(
             const float v = to_float(val_t);
             sum_sq += v * v;
         }
-        const float total_sq = block_reduce_sum_256(sum_sq, s_warp);
+        const float total_sq = wginfer::cuda::block_reduce_sum<kBlock>(sum_sq);
         const float inv_rms = rsqrtf(total_sq / static_cast<float>(hs) + eps);
 
         for (size_t c = tid; c < hs; c += kBlock) {
@@ -218,38 +202,6 @@ void launch_decode_entry_embed_rms_norm(
     CUDA_CHECK(cudaGetLastError());
 }
 
-class CaptureGuard {
-public:
-    explicit CaptureGuard(cudaStream_t stream) : _stream(stream), _active(true) {}
-    CaptureGuard(const CaptureGuard &) = delete;
-    CaptureGuard &operator=(const CaptureGuard &) = delete;
-
-    void disarm() { _active = false; }
-
-    ~CaptureGuard() {
-        if (_active) {
-            cudaGraph_t discarded = nullptr;
-            cudaStreamEndCapture(_stream, &discarded);
-            if (discarded) {
-                cudaGraphDestroy(discarded);
-            }
-        }
-    }
-
-private:
-    cudaStream_t _stream;
-    bool _active;
-};
-
-bool valid_tensor_1d(const Tensor *t, int device_id, wginferDataType_t dtype, size_t d0) {
-    return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
-           t->isContiguous() && t->dtype() == dtype && t->ndim() == 1 && t->shape()[0] == d0;
-}
-
-bool valid_tensor_1d(const tensor_t &t, int device_id, wginferDataType_t dtype, size_t d0) {
-    return valid_tensor_1d(t.get(), device_id, dtype, d0);
-}
-
 bool valid_tensor_1d_param(const tensor_t &t, int device_id, size_t d0) {
     if (!t || t->deviceType() != WGINFER_DEVICE_NVIDIA || t->deviceId() != device_id ||
         !t->isContiguous() || t->ndim() != 1 || t->shape()[0] != d0) {
@@ -259,32 +211,10 @@ bool valid_tensor_1d_param(const tensor_t &t, int device_id, size_t d0) {
     return dt == WGINFER_DTYPE_F32 || dt == WGINFER_DTYPE_F16 || dt == WGINFER_DTYPE_BF16;
 }
 
-bool valid_tensor_2d(const tensor_t &t, int device_id, wginferDataType_t dtype, size_t d0, size_t d1) {
-    return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
-           t->isContiguous() && t->dtype() == dtype && t->ndim() == 2 &&
-           t->shape()[0] == d0 && t->shape()[1] == d1;
-}
-
-bool valid_tensor_3d(const tensor_t &t, int device_id, wginferDataType_t dtype, size_t d0, size_t d1, size_t d2) {
-    return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
-           t->isContiguous() && t->dtype() == dtype && t->ndim() == 3 &&
-           t->shape()[0] == d0 && t->shape()[1] == d1 && t->shape()[2] == d2;
-}
-
 bool valid_kv_cache_3d(const tensor_t &t, int device_id, wginferDataType_t dtype, size_t min_rows, size_t nkvh, size_t dh) {
     return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
            t->isContiguous() && t->dtype() == dtype && t->ndim() == 3 &&
            t->shape()[0] >= min_rows && t->shape()[1] == nkvh && t->shape()[2] == dh;
-}
-
-template <typename T>
-uint64_t float_bits(T v);
-
-template <>
-uint64_t float_bits(float v) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(bits));
-    return static_cast<uint64_t>(bits);
 }
 
 class NvidiaDecodeGraph final : public DecodeGraph {
@@ -310,8 +240,7 @@ public:
         int64_t token_id,
         size_t start_pos,
         bool &need_sync_from_default) override {
-        const char *disable = std::getenv("WGINFER_DISABLE_CUDA_GRAPH");
-        if (disable && std::strcmp(disable, "1") == 0) {
+        if (cuda_graph_disabled()) {
             return std::nullopt;
         }
 

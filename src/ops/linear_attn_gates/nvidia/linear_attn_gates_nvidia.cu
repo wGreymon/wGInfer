@@ -1,32 +1,10 @@
 #include "linear_attn_gates_nvidia.cuh"
 
 #include "../../../utils.hpp"
+#include "../../../utils/cuda_reduce.cuh"
 #include "../../../utils/gpu_utils.hpp"
 
 namespace {
-
-__device__ __forceinline__ float softplus_stable(float x) {
-    if (x > 20.0f) {
-        return x;
-    }
-    if (x < -20.0f) {
-        return expf(x);
-    }
-    return log1pf(expf(x));
-}
-
-__device__ __forceinline__ float read_param(const std::byte *data, wginferDataType_t dtype, size_t idx) {
-    switch (dtype) {
-    case WGINFER_DTYPE_F32:
-        return reinterpret_cast<const float *>(data)[idx];
-    case WGINFER_DTYPE_F16:
-        return __half2float(reinterpret_cast<const half *>(data)[idx]);
-    case WGINFER_DTYPE_BF16:
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(data)[idx]);
-    default:
-        return 0.0f;
-    }
-}
 
 template <typename OutT, typename InT>
 __global__ void linear_attn_gates_kernel(
@@ -47,9 +25,9 @@ __global__ void linear_attn_gates_kernel(
     const size_t h = idx % H;
     const float a_val = to_float(a[idx]);
     const float b_val = to_float(b[idx]);
-    const float a_log_val = read_param(a_log, a_log_dtype, h);
-    const float dt_val = read_param(dt_bias, dt_bias_dtype, h);
-    out_g[idx] = from_float<OutT>(-expf(a_log_val) * softplus_stable(a_val + dt_val));
+    const float a_log_val = wginfer::cuda::read_scalar_as_float(a_log, a_log_dtype, h);
+    const float dt_val = wginfer::cuda::read_scalar_as_float(dt_bias, dt_bias_dtype, h);
+    out_g[idx] = from_float<OutT>(-expf(a_log_val) * wginfer::cuda::softplus_stable(a_val + dt_val));
     out_beta[idx] = from_float<OutT>(1.0f / (1.0f + expf(-b_val)));
 }
 

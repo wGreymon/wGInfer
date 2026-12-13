@@ -1,5 +1,6 @@
 #include "../decode_graph.hpp"
 #include "../model.hpp"
+#include "../../common/nvidia/decode_graph_utils.cuh"
 
 #include "../../../core/context/context.hpp"
 #include "../../../device/scoped_device.hpp"
@@ -28,7 +29,12 @@ namespace wginfer::models::qwen2 {
 
 namespace {
 
-constexpr size_t kMaxDecodeSplits = 128;
+using wginfer::models::nvidia::CaptureGuard;
+using wginfer::models::nvidia::cuda_graph_disabled;
+using wginfer::models::nvidia::float_bits;
+using wginfer::models::nvidia::kMaxDecodeSplits;
+using wginfer::models::nvidia::valid_tensor_1d;
+using wginfer::models::nvidia::valid_tensor_2d;
 
 struct DecodeStepMeta {
     int64_t token_id;
@@ -52,48 +58,6 @@ __global__ void copy_page_ids_kernel(int32_t *dst, const int32_t *src, size_t co
     }
 }
 
-class CaptureGuard {
-public:
-    explicit CaptureGuard(cudaStream_t stream) : _stream(stream), _active(true) {}
-    CaptureGuard(const CaptureGuard &) = delete;
-    CaptureGuard &operator=(const CaptureGuard &) = delete;
-
-    void disarm() { _active = false; }
-
-    ~CaptureGuard() {
-        if (_active) {
-            cudaGraph_t discarded = nullptr;
-            cudaStreamEndCapture(_stream, &discarded);
-            if (discarded) {
-                cudaGraphDestroy(discarded);
-            }
-        }
-    }
-
-private:
-    cudaStream_t _stream;
-    bool _active;
-};
-
-bool valid_tensor_1d(const Tensor *t, int device_id, wginferDataType_t dtype, size_t d0) {
-    return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
-           t->isContiguous() && t->dtype() == dtype && t->ndim() == 1 && t->shape()[0] == d0;
-}
-
-bool valid_tensor_1d(const tensor_t &t, int device_id, wginferDataType_t dtype, size_t d0) {
-    return valid_tensor_1d(t.get(), device_id, dtype, d0);
-}
-
-bool valid_tensor_2d(const Tensor *t, int device_id, wginferDataType_t dtype, size_t d0, size_t d1) {
-    return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
-           t->isContiguous() && t->dtype() == dtype && t->ndim() == 2 &&
-           t->shape()[0] == d0 && t->shape()[1] == d1;
-}
-
-bool valid_tensor_2d(const tensor_t &t, int device_id, wginferDataType_t dtype, size_t d0, size_t d1) {
-    return valid_tensor_2d(t.get(), device_id, dtype, d0, d1);
-}
-
 bool valid_kv_pool_tensor(const Tensor *t, int device_id, wginferDataType_t dtype) {
     return t && t->deviceType() == WGINFER_DEVICE_NVIDIA && t->deviceId() == device_id &&
            t->isContiguous() && t->dtype() == dtype;
@@ -109,16 +73,6 @@ const Tensor *optional_bias_raw(const tensor_t &bias) {
 
 tensor_t optional_bias_ptr(const tensor_t &bias) {
     return bias && bias->numel() == 0 ? nullptr : bias;
-}
-
-template <typename T>
-uint64_t float_bits(T v);
-
-template <>
-uint64_t float_bits(float v) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(bits));
-    return static_cast<uint64_t>(bits);
 }
 
 class NvidiaDecodeGraph final : public DecodeGraph {
@@ -141,8 +95,7 @@ public:
         size_t total_len,
         size_t write_row,
         bool &need_sync_from_default) override {
-        const char *disable = std::getenv("WGINFER_DISABLE_CUDA_GRAPH");
-        if (disable && std::strcmp(disable, "1") == 0) {
+        if (cuda_graph_disabled()) {
             return std::nullopt;
         }
 

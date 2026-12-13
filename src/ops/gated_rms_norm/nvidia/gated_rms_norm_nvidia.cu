@@ -1,37 +1,12 @@
 #include "gated_rms_norm_nvidia.cuh"
 
 #include "../../../utils.hpp"
+#include "../../../utils/cuda_reduce.cuh"
 #include "../../../utils/gpu_utils.hpp"
 
 #include <cstddef>
 
 namespace {
-
-template <typename T>
-__device__ __forceinline__ float warp_reduce_sum_float(float local_val) {
-#pragma unroll
-    for (int stride = 16; stride > 0; stride >>= 1) {
-        local_val += __shfl_xor_sync(0xffffffff, local_val, stride);
-    }
-    return local_val;
-}
-
-template <const int BLOCK_SIZE = 256>
-__device__ __forceinline__ float block_reduce_sum_float(float local_val) {
-    constexpr int warp_per_block = CEIL(BLOCK_SIZE, 32);
-    const int warp_id = threadIdx.x / 32;
-    const int lane_id = threadIdx.x % 32;
-    __shared__ float shared_val[warp_per_block];
-
-    local_val = warp_reduce_sum_float<float>(local_val);
-    if (lane_id == 0) {
-        shared_val[warp_id] = local_val;
-    }
-    __syncthreads();
-
-    float lane_val = lane_id < warp_per_block ? shared_val[lane_id] : 0.0f;
-    return warp_reduce_sum_float<float>(lane_val);
-}
 
 template <typename T>
 __global__ void gated_rms_norm_kernel(
@@ -60,7 +35,7 @@ __global__ void gated_rms_norm_kernel(
         sum_thread += x * x;
     }
 
-    const float sum_block = block_reduce_sum_float<>(sum_thread);
+    const float sum_block = wginfer::cuda::block_reduce_sum<256>(sum_thread);
     const float mean_sq = sum_block / static_cast<float>(N);
     const float scale_rms = rsqrtf(mean_sq + eps);
 
@@ -108,7 +83,7 @@ __global__ void gated_rms_norm_n128_vec_kernel(
         const float xf = to_float(x_elems[i]);
         sum_sq += xf * xf;
     }
-    sum_sq = warp_reduce_sum_float<float>(sum_sq);
+    sum_sq = wginfer::cuda::warp_reduce_sum(sum_sq);
     const float scale_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
 
     const uint2 g_vec = reinterpret_cast<const uint2 *>(gate + gate_row_offset)[vec_col];

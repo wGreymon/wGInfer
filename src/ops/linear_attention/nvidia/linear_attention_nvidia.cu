@@ -3,8 +3,9 @@
 #include "../../../core/wginfer_core.hpp"
 #include "../../../tensor/tensor.hpp"
 #include "../../../utils.hpp"
+#include "../../../utils/cuda_mma.cuh"
+#include "../../../utils/cuda_reduce.cuh"
 #include "../../../utils/gpu_utils.hpp"
-#include "../../self_attention/nvidia/tensor_attention.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -12,20 +13,7 @@
 
 namespace {
 
-namespace attention = wginfer::ops::nvidia::attention;
-
-__device__ __forceinline__ float read_value(const std::byte *data, wginferDataType_t dtype, size_t idx) {
-    switch (dtype) {
-    case WGINFER_DTYPE_F32:
-        return reinterpret_cast<const float *>(data)[idx];
-    case WGINFER_DTYPE_F16:
-        return __half2float(reinterpret_cast<const half *>(data)[idx]);
-    case WGINFER_DTYPE_BF16:
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(data)[idx]);
-    default:
-        return 0.0f;
-    }
-}
+constexpr int kRowPadding = 8;
 
 template <typename DataT, typename StateT>
 __global__ void linear_attention_warp_k128_kernel(
@@ -98,8 +86,8 @@ __global__ void linear_attention_warp_k128_kernel(
         }
         if (tid < chunk) {
             const size_t scalar_off = (t_base + static_cast<size_t>(tid)) * nhead + head;
-            g_smem[tid] = expf(read_value(g, g_dtype, scalar_off));
-            beta_smem[tid] = read_value(beta, beta_dtype, scalar_off);
+            g_smem[tid] = expf(wginfer::cuda::read_scalar_as_float(g, g_dtype, scalar_off));
+            beta_smem[tid] = wginfer::cuda::read_scalar_as_float(beta, beta_dtype, scalar_off);
         }
         __syncthreads();
 
@@ -148,27 +136,6 @@ __global__ void linear_attention_warp_k128_kernel(
     }
 }
 
-__device__ __forceinline__ float block_reduce_sum_128(float val, float *warp_red) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, offset);
-    }
-    if (lane == 0) {
-        warp_red[warp] = val;
-    }
-    __syncthreads();
-    float sum = (lane < 4) ? warp_red[lane] : 0.0f;
-#pragma unroll
-    for (int offset = 2; offset > 0; offset >>= 1) {
-        sum += __shfl_xor_sync(0xffffffff, sum, offset);
-    }
-    __syncthreads();
-    return __shfl_sync(0xffffffff, sum, 0);
-}
-
 template <typename DataT, typename StateT>
 __global__ void linear_attention_general_kernel(
     DataT *__restrict__ out,
@@ -192,7 +159,6 @@ __global__ void linear_attention_general_kernel(
     }
 
     extern __shared__ float s_col[];
-    __shared__ float warp_red[4];
 
     const size_t head_state_base = head * kdim * vdim;
     for (size_t ki = static_cast<size_t>(threadIdx.x); ki < kdim; ki += static_cast<size_t>(blockDim.x)) {
@@ -204,8 +170,8 @@ __global__ void linear_attention_general_kernel(
 
     for (size_t seq = 0; seq < seqlen; ++seq) {
         const size_t scalar_offset = seq * nhead + head;
-        const float g_scale = expf(read_value(g, g_dtype, scalar_offset));
-        const float beta_scale = read_value(beta, beta_dtype, scalar_offset);
+        const float g_scale = expf(wginfer::cuda::read_scalar_as_float(g, g_dtype, scalar_offset));
+        const float beta_scale = wginfer::cuda::read_scalar_as_float(beta, beta_dtype, scalar_offset);
         const float v_val = to_float(v[(seq * nhead + head) * vdim + v_col]);
         const size_t qk_base = (seq * nhead + head) * kdim;
 
@@ -215,7 +181,7 @@ __global__ void linear_attention_general_kernel(
             s_col[ki] = decayed;
             local_kv = fmaf(decayed, to_float(k[qk_base + ki]), local_kv);
         }
-        const float kv_mem = block_reduce_sum_128(local_kv, warp_red);
+        const float kv_mem = wginfer::cuda::block_reduce_sum<128>(local_kv);
         const float delta = (v_val - kv_mem) * beta_scale;
 
         float local_out = 0.0f;
@@ -224,7 +190,7 @@ __global__ void linear_attention_general_kernel(
             s_col[ki] = updated;
             local_out = fmaf(updated, to_float(q[qk_base + ki]), local_out);
         }
-        const float out_acc = block_reduce_sum_128(local_out, warp_red);
+        const float out_acc = wginfer::cuda::block_reduce_sum<128>(local_out);
         if (threadIdx.x == 0) {
             out[(seq * nhead + head) * vdim + v_col] = from_float<DataT>(out_acc);
         }
@@ -246,16 +212,6 @@ __device__ __forceinline__ uint32_t pack_pair(float first, float second) {
     } else {
         asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(result) : "f"(first), "f"(second));
     }
-    return result;
-}
-
-template <typename T>
-__device__ __forceinline__ uint4 load_a_fragment_trans(const T *row) {
-    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(row));
-    uint4 result;
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(result.x), "=r"(result.y), "=r"(result.z), "=r"(result.w)
-        : "r"(address) : "memory");
     return result;
 }
 #endif
@@ -281,8 +237,8 @@ __global__ void gdn_chunk_prepare_wu_kernel(
 #if __CUDA_ARCH__ >= 800
     constexpr int BT = kChunkBT;
     constexpr int kDim = kChunkKDim;
-    constexpr int kStrideKV = kDim + attention::row_padding; // 136
-    constexpr int kStrideA = BT + attention::row_padding;    // 72
+    constexpr int kStrideKV = kDim + kRowPadding; // 136
+    constexpr int kStrideA = BT + kRowPadding;    // 72
     constexpr int kPacks = kDim / (sizeof(uint4) / sizeof(DataT));
 
     const size_t chunk_id = static_cast<size_t>(blockIdx.x);
@@ -309,8 +265,8 @@ __global__ void gdn_chunk_prepare_wu_kernel(
     if (tid < BT) {
         if (tid < count) {
             const size_t scalar_off = (t_start + static_cast<size_t>(tid)) * nhead + head;
-            g_cum_smem[tid] = read_value(g, g_dtype, scalar_off);
-            beta_smem[tid] = read_value(beta, beta_dtype, scalar_off);
+            g_cum_smem[tid] = wginfer::cuda::read_scalar_as_float(g, g_dtype, scalar_off);
+            beta_smem[tid] = wginfer::cuda::read_scalar_as_float(beta, beta_dtype, scalar_off);
         } else {
             g_cum_smem[tid] = 0.0f;
             beta_smem[tid] = 0.0f;
@@ -343,12 +299,12 @@ __global__ void gdn_chunk_prepare_wu_kernel(
     float kk_acc[BT / 8][4] = {};
 #pragma unroll
     for (int depth = 0; depth < kDim; depth += 16) {
-        const uint4 a = attention::load_a_fragment(&kv_smem[m_base + (lane % 16)][depth + (lane / 16) * 8]);
+        const uint4 a = wginfer::cuda::load_a_fragment(&kv_smem[m_base + (lane % 16)][depth + (lane / 16) * 8]);
 #pragma unroll
         for (int nt = 0; nt < BT / 8; ++nt) {
-            const uint2 b = attention::load_b_fragment<false>(
+            const uint2 b = wginfer::cuda::load_b_fragment<false>(
                 &kv_smem[nt * 8 + (lane % 8)][depth + ((lane / 8) % 2) * 8]);
-            attention::mma_tile<DataT>(kk_acc[nt], a, b);
+            wginfer::cuda::mma_tile<DataT>(kk_acc[nt], a, b);
         }
     }
 
@@ -415,11 +371,11 @@ __global__ void gdn_chunk_prepare_wu_kernel(
     float w_acc[kDim / 8][4] = {};
 #pragma unroll
     for (int depth = 0; depth < BT; depth += 16) {
-        const uint4 a = attention::load_a_fragment(&a_half[m_base + (lane % 16)][depth + (lane / 16) * 8]);
+        const uint4 a = wginfer::cuda::load_a_fragment(&a_half[m_base + (lane % 16)][depth + (lane / 16) * 8]);
 #pragma unroll
         for (int nt = 0; nt < kDim / 8; ++nt) {
-            const uint2 b = attention::load_b_fragment<true>(&kv_smem[depth + (lane % 16)][nt * 8]);
-            attention::mma_tile<DataT>(w_acc[nt], a, b);
+            const uint2 b = wginfer::cuda::load_b_fragment<true>(&kv_smem[depth + (lane % 16)][nt * 8]);
+            wginfer::cuda::mma_tile<DataT>(w_acc[nt], a, b);
         }
     }
 
@@ -453,11 +409,11 @@ __global__ void gdn_chunk_prepare_wu_kernel(
     float u_acc[kDim / 8][4] = {};
 #pragma unroll
     for (int depth = 0; depth < BT; depth += 16) {
-        const uint4 a = attention::load_a_fragment(&a_half[m_base + (lane % 16)][depth + (lane / 16) * 8]);
+        const uint4 a = wginfer::cuda::load_a_fragment(&a_half[m_base + (lane % 16)][depth + (lane / 16) * 8]);
 #pragma unroll
         for (int nt = 0; nt < kDim / 8; ++nt) {
-            const uint2 b = attention::load_b_fragment<true>(&kv_smem[depth + (lane % 16)][nt * 8]);
-            attention::mma_tile<DataT>(u_acc[nt], a, b);
+            const uint2 b = wginfer::cuda::load_b_fragment<true>(&kv_smem[depth + (lane % 16)][nt * 8]);
+            wginfer::cuda::mma_tile<DataT>(u_acc[nt], a, b);
         }
     }
 
@@ -490,8 +446,8 @@ __global__ void gdn_chunk_recurrence_kernel(
     constexpr int kDim = kChunkKDim;
     constexpr int kVDim = kChunkVDim;
     constexpr int kVTile = 32;
-    constexpr int kStrideKV = kDim + attention::row_padding;   // 136
-    constexpr int kStrideV = kVTile + attention::row_padding;  // 40
+    constexpr int kStrideKV = kDim + kRowPadding;   // 136
+    constexpr int kStrideV = kVTile + kRowPadding;  // 40
     constexpr int kPacks = kDim / (sizeof(uint4) / sizeof(DataT));
 
     const size_t head = static_cast<size_t>(blockIdx.x);
@@ -557,11 +513,11 @@ __global__ void gdn_chunk_recurrence_kernel(
         float ws_acc[kVTile / 8][4] = {};
 #pragma unroll
         for (int depth = 0; depth < kDim; depth += 16) {
-            const uint4 a = attention::load_a_fragment(&wk_smem[m_base + (lane % 16)][depth + (lane / 16) * 8]);
+            const uint4 a = wginfer::cuda::load_a_fragment(&wk_smem[m_base + (lane % 16)][depth + (lane / 16) * 8]);
 #pragma unroll
             for (int vt = 0; vt < kVTile / 8; ++vt) {
-                const uint2 b = attention::load_b_fragment<true>(&s_smem[depth + (lane % 16)][vt * 8]);
-                attention::mma_tile<DataT>(ws_acc[vt], a, b);
+                const uint2 b = wginfer::cuda::load_b_fragment<true>(&s_smem[depth + (lane % 16)][vt * 8]);
+                wginfer::cuda::mma_tile<DataT>(ws_acc[vt], a, b);
             }
         }
 
@@ -617,8 +573,8 @@ __global__ void gdn_chunk_recurrence_kernel(
         for (int depth = 0; depth < kDim / 16; ++depth) {
 #pragma unroll
             for (int vt = 0; vt < kVTile / 8; ++vt) {
-                const uint2 b = attention::load_b_fragment<true>(&s_smem[depth * 16 + (lane % 16)][vt * 8]);
-                attention::mma_tile<DataT>(o_acc[vt], q_frag[depth], b);
+                const uint2 b = wginfer::cuda::load_b_fragment<true>(&s_smem[depth * 16 + (lane % 16)][vt * 8]);
+                wginfer::cuda::mma_tile<DataT>(o_acc[vt], q_frag[depth], b);
             }
         }
         const float g_exp0 = (row0 < count) ? expf(g_cum_smem[row0]) : 0.0f;
@@ -636,9 +592,9 @@ __global__ void gdn_chunk_recurrence_kernel(
         for (int depth = 0; depth < kDim / 16; ++depth) {
 #pragma unroll
             for (int nt = 0; nt < BT / 8; ++nt) {
-                const uint2 b = attention::load_b_fragment<false>(
+                const uint2 b = wginfer::cuda::load_b_fragment<false>(
                     &wk_smem[nt * 8 + (lane % 8)][depth * 16 + ((lane / 8) % 2) * 8]);
-                attention::mma_tile<DataT>(p_scores[nt], q_frag[depth], b);
+                wginfer::cuda::mma_tile<DataT>(p_scores[nt], q_frag[depth], b);
             }
         }
         const float g_q0 = (row0 < count) ? g_cum_smem[row0] : 0.0f;
@@ -661,8 +617,8 @@ __global__ void gdn_chunk_recurrence_kernel(
                                        pack_pair<DataT>(hi[0], hi[1]), pack_pair<DataT>(hi[2], hi[3]));
 #pragma unroll
             for (int vt = 0; vt < kVTile / 8; ++vt) {
-                const uint2 b = attention::load_b_fragment<true>(&delta_smem[key + (lane % 16)][vt * 8]);
-                attention::mma_tile<DataT>(o_acc[vt], p, b);
+                const uint2 b = wginfer::cuda::load_b_fragment<true>(&delta_smem[key + (lane % 16)][vt * 8]);
+                wginfer::cuda::mma_tile<DataT>(o_acc[vt], p, b);
             }
         }
 
@@ -724,12 +680,12 @@ __global__ void gdn_chunk_recurrence_kernel(
             const int k_row = warp * 32 + kt * 16;
 #pragma unroll
             for (int depth = 0; depth < BT; depth += 16) {
-                const uint4 a = load_a_fragment_trans(
+                const uint4 a = wginfer::cuda::load_a_fragment_trans(
                     &wk_smem[depth + (lane / 16) * 8 + (lane % 8)][k_row + ((lane / 8) % 2) * 8]);
 #pragma unroll
                 for (int vt = 0; vt < kVTile / 8; ++vt) {
-                    const uint2 b = attention::load_b_fragment<true>(&delta_smem[depth + (lane % 16)][vt * 8]);
-                    attention::mma_tile<DataT>(s_acc[kt][vt], a, b);
+                    const uint2 b = wginfer::cuda::load_b_fragment<true>(&delta_smem[depth + (lane % 16)][vt * 8]);
+                    wginfer::cuda::mma_tile<DataT>(s_acc[kt][vt], a, b);
                 }
             }
         }
@@ -756,6 +712,18 @@ __global__ void gdn_chunk_recurrence_kernel(
 #endif
 }
 
+bool has_linear_attn_tensor_cores() {
+    const int device = wginfer::core::context().runtime().deviceId();
+    static thread_local int last_device = -1;
+    static thread_local bool available = false;
+    if (last_device != device) {
+        available = wginfer::cuda::has_sm80_tensor_cores(
+            reinterpret_cast<const void *>(gdn_chunk_prepare_wu_kernel<half>));
+        last_device = device;
+    }
+    return available;
+}
+
 template <typename DataT, typename StateT>
 void launch_linear_attention(
     std::byte *out,
@@ -778,7 +746,7 @@ void launch_linear_attention(
         const auto align_qkv = reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(q) |
                                reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v);
         if (seqlen >= static_cast<size_t>(kChunkBT) && kdim == kChunkKDim && vdim == kChunkVDim &&
-            attention::has_tensor_cores() && (align_qkv % alignof(uint4) == 0)) {
+            has_linear_attn_tensor_cores() && (align_qkv % alignof(uint4) == 0)) {
             const size_t n_chunks = CEIL(seqlen, static_cast<size_t>(kChunkBT));
             const size_t mat_bytes = nhead * n_chunks * kChunkBT * kChunkKDim * sizeof(DataT);
             const size_t g_bytes = nhead * n_chunks * kChunkBT * sizeof(float);

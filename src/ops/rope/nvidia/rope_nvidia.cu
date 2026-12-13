@@ -9,29 +9,6 @@
 
 namespace {
 
-// 将不同 T 转为 float 做计算
-template <typename T> __device__ __forceinline__ float to_float_t(T v) {
-  return static_cast<float>(v);
-}
-template <> __device__ __forceinline__ float to_float_t(half v) {
-  return __half2float(v);
-}
-template <> __device__ __forceinline__ float to_float_t(__nv_bfloat16 v) {
-  return __bfloat162float(v);
-}
-
-// 将 float 转回不同 T
-template <typename T> __device__ __forceinline__ T from_float_t(float v) {
-  return static_cast<T>(v);
-}
-template <> __device__ __forceinline__ half from_float_t<half>(float v) {
-  return __float2half(v);
-}
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_float_t<__nv_bfloat16>(float v) {
-  return __float2bfloat16(v);
-}
-
 template <typename T>
 __device__ void rotate_head(T *out, const T *in, const T *bias, float pos_val, size_t head_dim, float theta) {
   const size_t half = head_dim / 2;
@@ -42,18 +19,18 @@ __device__ void rotate_head(T *out, const T *in, const T *bias, float pos_val, s
     float sinv, cosv;
     sincosf(phi, &sinv, &cosv);
 
-    float a = to_float_t(in[j]);
-    float b = to_float_t(in[j + half]);
+    float a = to_float(in[j]);
+    float b = to_float(in[j + half]);
     if (bias != nullptr) {
-      a = to_float_t(from_float_t<T>(a + to_float_t(bias[j])));
-      b = to_float_t(from_float_t<T>(b + to_float_t(bias[j + half])));
+      a = to_float(from_float<T>(a + to_float(bias[j])));
+      b = to_float(from_float<T>(b + to_float(bias[j + half])));
     }
 
     const float outa = a * cosv - b * sinv;
     const float outb = b * cosv + a * sinv;
 
-    out[j] = from_float_t<T>(outa);
-    out[j + half] = from_float_t<T>(outb);
+    out[j] = from_float<T>(outa);
+    out[j + half] = from_float<T>(outb);
   }
 }
 
@@ -62,7 +39,7 @@ __global__ void rope_kernel(T *out, const T *in, const int64_t *pos_ids,
                             size_t nhead, size_t head_dim, float theta) {
     const size_t head = blockIdx.x;
     rotate_head(out + head * head_dim, in + head * head_dim, static_cast<const T *>(nullptr),
-                to_float_t(pos_ids[head / nhead]), head_dim, theta);
+                to_float(pos_ids[head / nhead]), head_dim, theta);
 }
 
 template <typename T>
@@ -74,10 +51,10 @@ __global__ void split_rope_kernel(T *q, T *k, T *v, const T *packed, const int64
     const T *src = packed + static_cast<size_t>(blockIdx.x) * dim;
     if (head < q_heads) {
         rotate_head(q + (token * q_heads + head) * dim, src, static_cast<const T *>(nullptr),
-                    to_float_t(pos[token]), dim, theta);
+                    to_float(pos[token]), dim, theta);
     } else if (head < q_heads + kv_heads) {
         rotate_head(k + (token * kv_heads + head - q_heads) * dim, src, static_cast<const T *>(nullptr),
-                    to_float_t(pos[token]), dim, theta);
+                    to_float(pos[token]), dim, theta);
     } else {
         T *dst = v + (token * kv_heads + head - q_heads - kv_heads) * dim;
         for (size_t i = threadIdx.x; i < dim; i += blockDim.x) {
@@ -117,10 +94,10 @@ __global__ void split_rope_token_kernel(T *q, T *k, T *v, const T *packed, const
         const float sinv = s_sin[j];
         const T *src_h = token_packed + h * dim;
         T *dst_h = (h < q_heads) ? (q_tok + h * dim) : (k_tok + (h - q_heads) * dim);
-        const float a = to_float_t(src_h[j]);
-        const float b = to_float_t(src_h[j + half]);
-        dst_h[j] = from_float_t<T>(a * cosv - b * sinv);
-        dst_h[j + half] = from_float_t<T>(b * cosv + a * sinv);
+        const float a = to_float(src_h[j]);
+        const float b = to_float(src_h[j + half]);
+        dst_h[j] = from_float<T>(a * cosv - b * sinv);
+        dst_h[j + half] = from_float<T>(b * cosv + a * sinv);
     }
 
     const T *v_src = token_packed + rot_heads * dim;
@@ -150,10 +127,10 @@ __global__ void split_rope_decode_kernel(T *q, T *k_cache, T *v_cache, const T *
     const T *head_bias = bias ? (bias + head * dim) : nullptr;
     const size_t row = static_cast<size_t>(*write_row);
     if (head < q_heads) {
-        rotate_head(q + head * dim, src, head_bias, to_float_t(*pos), dim, theta);
+        rotate_head(q + head * dim, src, head_bias, to_float(*pos), dim, theta);
     } else if (head < q_heads + kv_heads) {
         rotate_head(k_cache + (row * kv_heads + (head - q_heads)) * dim, src, head_bias,
-                    to_float_t(*pos), dim, theta);
+                    to_float(*pos), dim, theta);
     } else {
         T *dst = v_cache + (row * kv_heads + (head - q_heads - kv_heads)) * dim;
         constexpr int VEC = static_cast<int>(sizeof(uint4) / sizeof(T));
@@ -167,7 +144,7 @@ __global__ void split_rope_decode_kernel(T *q, T *k_cache, T *v_cache, const T *
             }
         } else {
             for (size_t i = threadIdx.x; i < dim; i += blockDim.x) {
-                dst[i] = head_bias ? from_float_t<T>(to_float_t(src[i]) + to_float_t(head_bias[i])) : src[i];
+                dst[i] = head_bias ? from_float<T>(to_float(src[i]) + to_float(head_bias[i])) : src[i];
             }
         }
     }
