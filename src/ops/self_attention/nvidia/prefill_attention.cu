@@ -1,4 +1,5 @@
 #include "self_attention_nvidia.cuh"
+#include "tensor_attention.cuh"
 
 #include "../../../core/context/context.hpp"
 #include "../../../utils.hpp"
@@ -15,25 +16,7 @@ constexpr int query_rows = 16;
 constexpr int key_rows = 64;
 constexpr int block_threads = 128;
 constexpr int lanes_per_query = block_threads / query_rows;
-constexpr int skew = 8;  // Pad shared rows to reduce bank conflicts during WMMA loads.
-
-// All rows start on a 16-byte boundary. Pad the last tile with zeros.
-template <typename T>
-__device__ void stage_rows(T *tile, const T *src, int width, int count, int capacity,
-                           const size_t *rows, size_t first_row = 0, size_t stride = 1) {
-    constexpr int elements = sizeof(uint4) / sizeof(T);
-    const int vectors = width / elements;
-    for (int i = threadIdx.x; i < capacity * vectors; i += block_threads) {
-        const int row = i / vectors;
-        const int col = (i % vectors) * elements;
-        uint4 value{};
-        if (row < count) {
-            const size_t index = rows ? rows[row] : first_row + row * stride;
-            value = *reinterpret_cast<const uint4 *>(src + index * width + col);
-        }
-        *reinterpret_cast<uint4 *>(tile + row * (width + skew) + col) = value;
-    }
-}
+constexpr int skew = attention::row_padding;
 
 // Each group of eight lanes owns one query's running maximum and denominator.
 template <typename T>
@@ -88,7 +71,7 @@ __global__ void prefill_attention_kernel(T *out, const T *q, const T *k, const T
     __shared__ size_t rows[key_rows];
     __shared__ float row_factor[query_rows];
 
-    stage_rows(query_tile, q, d, query_count, query_rows, nullptr, query_start * heads + head, heads);
+    attention::stage_rows<block_threads>(query_tile, q, d, query_count, query_rows, nullptr, query_start * heads + head, heads);
     for (int i = tid; i < query_rows * dv; i += block_threads) numerators[i] = 0.0f;
     float maximum = -INFINITY;
     float denominator = 0.0f;
@@ -102,7 +85,7 @@ __global__ void prefill_attention_kernel(T *out, const T *q, const T *k, const T
             rows[tid] = physical * kv_heads + kv_head;
         }
         __syncthreads();
-        stage_rows(kv_tile, k, d, count, key_rows, rows);
+        attention::stage_rows<block_threads>(kv_tile, k, d, count, key_rows, rows);
         __syncthreads();
 
         mma::fragment<mma::accumulator, 16, 16, 16, float> dot;
@@ -122,7 +105,7 @@ __global__ void prefill_attention_kernel(T *out, const T *q, const T *k, const T
         const int first_visible = static_cast<int>(min(first_row_keys, static_cast<ptrdiff_t>(key_rows)));
         const int row = tid / lanes_per_query;
         update_weights(scores, weights, maximum, denominator, row_factor, min(count, first_visible + row), scale);
-        stage_rows(kv_tile, v, dv, count, key_rows, rows);
+        attention::stage_rows<block_threads>(kv_tile, v, dv, count, key_rows, rows);
         __syncthreads();
         for (int i = tid; i < query_rows * dv; i += block_threads) numerators[i] *= row_factor[i / dv];
         __syncthreads();
@@ -182,38 +165,9 @@ __device__ __forceinline__ uint32_t pack_weights(float first, float second) {
     return result;
 }
 
-template <typename T>
-__device__ __forceinline__ void mma_tile(float (&sum)[4], uint4 a, uint2 b) {
-    if constexpr (std::is_same_v<T, half>) {
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
-            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
-    } else {
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
-            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
-    }
-}
-
-template <bool TRANSPOSE, typename T>
-__device__ __forceinline__ uint2 load_b_fragment(const T *row) {
-    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(row));
-    uint2 result;
-    if constexpr (TRANSPOSE) {
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-            : "=r"(result.x), "=r"(result.y) : "r"(address) : "memory");
-    } else {
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-            : "=r"(result.x), "=r"(result.y) : "r"(address) : "memory");
-    }
-    return result;
-}
-
 // Each four-lane subgroup reduces one query row and rescales its preceding KV tiles.
 __device__ __forceinline__ float warp_row_weights(float scores[][4], int element, int pair_col, int visible,
-                                                   float exp2_scale, float &maximum, float &denominator) {
+                                                  float exp2_scale, float &maximum, float &denominator) {
     float next = maximum;
 #pragma unroll
     for (int tile = 0; tile < warp_tile_keys / 8; ++tile) {
@@ -319,8 +273,8 @@ __global__ void prefill_query_tiles(T *out, const T *q, const T *k, const T *v,
             for (int depth = 0; depth < WIDTH / 16; ++depth) {
 #pragma unroll
                 for (int tile = 0; tile < warp_tile_keys / 8; ++tile) {
-                    const auto b = load_b_fragment<false>(&key_tile[tile * 8 + lane % 8][depth * 16 + (lane / 8 % 2) * 8]);
-                    mma_tile<T>(scores[tile], query[depth], b);
+                    const auto b = attention::load_b_fragment<false>(&key_tile[tile * 8 + lane % 8][depth * 16 + (lane / 8 % 2) * 8]);
+                    attention::mma_tile<T>(scores[tile], query[depth], b);
                 }
             }
             int visible[2];
@@ -329,7 +283,7 @@ __global__ void prefill_query_tiles(T *out, const T *q, const T *k, const T *v,
                 const size_t end = history + warp_start + row + r * 8 + 1;
                 visible[r] = end > start ? static_cast<int>(min(end - start, static_cast<size_t>(count))) : 0;
                 const float factor = warp_row_weights(scores, r * 2, pair_col, visible[r], exp2_scale,
-                                                       maximum[r], denominator[r]);
+                                                      maximum[r], denominator[r]);
 #pragma unroll
                 for (int tile = 0; tile < WIDTH / 8; ++tile) {
                     numerator[tile][r * 2] *= factor;
@@ -345,8 +299,8 @@ __global__ void prefill_query_tiles(T *out, const T *q, const T *k, const T *v,
                                                pack_weights<T>(hi[0], hi[1]), pack_weights<T>(hi[2], hi[3]));
 #pragma unroll
                     for (int tile = 0; tile < WIDTH / 8; ++tile) {
-                        const auto b = load_b_fragment<true>(&value_tile[key + lane % 16][tile * 8]);
-                        mma_tile<T>(numerator[tile], p, b);
+                        const auto b = attention::load_b_fragment<true>(&value_tile[key + lane % 16][tile * 8]);
+                        attention::mma_tile<T>(numerator[tile], p, b);
                     }
                 }
             } else {
@@ -396,7 +350,11 @@ __global__ void prefill_query_tiles(T *out, const T *q, const T *k, const T *v,
 #endif
 }
 
-bool has_tensor_prefill() {
+} // namespace
+
+namespace attention {
+
+bool has_tensor_cores() {
     const int device = core::context().runtime().deviceId();
     static thread_local int last_device = -1;
     static thread_local bool available = false;
@@ -410,7 +368,7 @@ bool has_tensor_prefill() {
     return available;
 }
 
-} // namespace
+} // namespace attention
 
 bool try_prefill_attention(std::byte *out, const std::byte *q, const std::byte *k, const std::byte *v,
                            wginferDataType_t dtype, size_t queries, size_t heads, size_t kv_heads,
@@ -424,7 +382,7 @@ bool try_prefill_attention(std::byte *out, const std::byte *q, const std::byte *
     const size_t shared = sizeof(half) * (query_rows * (d + skew) + key_rows * (std::max(d, dv) + skew) + query_rows * key_rows)
                           + sizeof(float) * query_rows * (key_rows + dv);
     constexpr size_t static_bytes = key_rows * sizeof(size_t) + query_rows * sizeof(float);
-    if (shared + static_bytes > 48 * 1024 || !has_tensor_prefill()) return false;
+    if (shared + static_bytes > 48 * 1024 || !attention::has_tensor_cores()) return false;
 
     const dim3 grid(CEIL(queries, static_cast<size_t>(query_rows)), heads);
     auto launch = [&](auto *typed) {
