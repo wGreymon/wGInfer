@@ -1,19 +1,21 @@
-from test_utils import *
-
 import argparse
+import io
 import json
-from transformers import AutoModelForCausalLM, AutoTokenizer
-import torch
-from huggingface_hub import snapshot_download
 import os
 import subprocess
-from pathlib import Path
-import time
-import wginfer
 import sys
-import io
+import time
+from pathlib import Path
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+import torch
+import wginfer
+from huggingface_hub import snapshot_download
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+if __package__:
+    from .test_utils import torch_device, wginfer_device
+else:
+    from test_utils import torch_device, wginfer_device
 
 RESULT_JSON_PREFIX = "__RESULT_JSON__="
 
@@ -32,12 +34,19 @@ def resolve_model_path(model_path=None):
 def load_hf_model(model_path=None, device_name="cpu"):
     model_path = resolve_model_path(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        torch_dtype=torch.bfloat16,
-        device_map=torch_device(device_name),
-        trust_remote_code=True,
-    )
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            dtype=torch.bfloat16,
+            trust_remote_code=True,
+        )
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+        )
+    model = model.to(torch_device(device_name)).eval()
 
     return tokenizer, model, model_path
 
@@ -237,6 +246,8 @@ def run_split_process_mode(args):
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu", choices=["cpu", "nvidia", "metax"], type=str)
     parser.add_argument("--model", default=None, type=str)
