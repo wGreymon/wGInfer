@@ -111,6 +111,9 @@ if __name__ == "__main__":
         (4, 3, 8, 5),
         (1, 4, 128, 128),
         (17, 4, 128, 128),
+        (64, 4, 128, 128),
+        (135, 4, 128, 128),
+        (256, 8, 128, 128),
     ]
     test_dtype_prec = [
         ("f32", 1e-5, 1e-5),
@@ -123,8 +126,11 @@ if __name__ == "__main__":
         for dtype_name, atol, rtol in test_dtype_prec:
             test_op_linear_attention(*shape, dtype_name, atol, rtol, args.device)
 
-    for seqlen in (1, 17, 64):
-        test_op_linear_attention(seqlen, 4, 128, 128, "bf16", 2e-2, 2e-2, args.device, True, False, "f32")
-        test_op_linear_attention(seqlen, 4, 128, 128, "bf16", 2e-2, 2e-2, args.device, True, True, "f32")
+    for seqlen in (1, 17, 64, 135, 256):
+        nhead = 8 if seqlen == 256 else 4
+        for dtype_name, tol in (("f16", 2e-3), ("bf16", 2e-2)):
+            test_op_linear_attention(seqlen, nhead, 128, 128, dtype_name, tol, tol, args.device, False, False, "f32")
+            test_op_linear_attention(seqlen, nhead, 128, 128, dtype_name, tol, tol, args.device, True, False, "f32")
+            test_op_linear_attention(seqlen, nhead, 128, 128, dtype_name, tol, tol, args.device, True, True, "f32")
 
     print("\033[92mTest passed!\033[0m\n")
