@@ -17,81 +17,6 @@ namespace wginfer::pybind {
 
 namespace {
 
-void assign_global_weight(
-    qwen2::ModelWeights &weights,
-    const std::string &name,
-    const wginfer::tensor_t &tensor) {
-    if (name == "in_embed") {
-        weights.in_embed = tensor;
-        return;
-    }
-    if (name == "out_embed") {
-        weights.out_embed = tensor;
-        return;
-    }
-    if (name == "out_norm_w") {
-        weights.out_norm_w = tensor;
-        return;
-    }
-    throw std::invalid_argument("Unknown global Qwen2 weight: " + name);
-}
-
-void assign_layer_weight(
-    qwen2::ModelWeights &weights,
-    const std::string &name,
-    size_t layer_idx,
-    const wginfer::tensor_t &tensor) {
-    if (name == "attn_norm_w") {
-        weights.attn_norm_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_q_w") {
-        weights.attn_q_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_q_b") {
-        weights.attn_q_b.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_k_w") {
-        weights.attn_k_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_k_b") {
-        weights.attn_k_b.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_v_w") {
-        weights.attn_v_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_v_b") {
-        weights.attn_v_b.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "attn_o_w") {
-        weights.attn_o_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "mlp_norm_w") {
-        weights.mlp_norm_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "mlp_gate_w") {
-        weights.mlp_gate_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "mlp_up_w") {
-        weights.mlp_up_w.at(layer_idx) = tensor;
-        return;
-    }
-    if (name == "mlp_down_w") {
-        weights.mlp_down_w.at(layer_idx) = tensor;
-        return;
-    }
-    throw std::invalid_argument("Unknown per-layer Qwen2 weight: " + name);
-}
-
 py::dict cache_stats(const qwen2::KVCacheStats &stats) {
     py::dict result;
     result["cached_tokens"] = stats.cached_tokens;
@@ -137,17 +62,14 @@ public:
         if (!tensor) {
             throw std::invalid_argument("tensor must not be None");
         }
-        assign_global_weight(model_->weights(), name, tensor->tensor());
+        model_->setWeight(name, tensor->tensor());
     }
 
     void set_layer_weight(const std::string &name, size_t layer_idx, const std::shared_ptr<PyTensor> &tensor) {
         if (!tensor) {
             throw std::invalid_argument("tensor must not be None");
         }
-        if (layer_idx >= model_->meta().nlayer) {
-            throw std::out_of_range("Qwen2 layer_idx out of range");
-        }
-        assign_layer_weight(model_->weights(), name, layer_idx, tensor->tensor());
+        model_->setLayerWeight(name, layer_idx, tensor->tensor());
     }
 
     int64_t infer(

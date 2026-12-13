@@ -33,6 +33,8 @@ public:
         size_t total_len,
         size_t write_row,
         bool &need_sync_from_default) = 0;
+
+    virtual void invalidate() = 0;
 };
 
 #ifdef ENABLE_NVIDIA_API

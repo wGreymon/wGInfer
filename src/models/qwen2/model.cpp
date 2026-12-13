@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace wginfer::models::qwen2 {
@@ -37,6 +38,71 @@ tensor_t optional_bias(const tensor_t &bias) {
 }
 
 } // namespace
+
+void Model::setWeight(const std::string &name, tensor_t tensor) {
+    std::lock_guard<std::mutex> lock(_execution);
+    if (!tensor) {
+        throw std::invalid_argument("tensor must not be null");
+    }
+    _graph_needs_sync_from_default = true;
+    if (_decode_graph) {
+        _decode_graph->invalidate();
+    }
+    if (name == "in_embed") {
+        _weights.in_embed = std::move(tensor);
+        return;
+    }
+    if (name == "out_embed") {
+        _weights.out_embed = std::move(tensor);
+        return;
+    }
+    if (name == "out_norm_w") {
+        _weights.out_norm_w = std::move(tensor);
+        return;
+    }
+    throw std::invalid_argument("Unknown global Qwen2 weight: " + name);
+}
+
+void Model::setLayerWeight(const std::string &name, size_t layer_idx, tensor_t tensor) {
+    std::lock_guard<std::mutex> lock(_execution);
+    if (!tensor) {
+        throw std::invalid_argument("tensor must not be null");
+    }
+    if (layer_idx >= _meta.nlayer) {
+        throw std::out_of_range("Qwen2 layer_idx out of range");
+    }
+    _graph_needs_sync_from_default = true;
+    if (_decode_graph) {
+        _decode_graph->invalidate();
+    }
+    if (name == "attn_norm_w") {
+        _weights.attn_norm_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_q_w") {
+        _weights.attn_q_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_q_b") {
+        _weights.attn_q_b.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_k_w") {
+        _weights.attn_k_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_k_b") {
+        _weights.attn_k_b.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_v_w") {
+        _weights.attn_v_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_v_b") {
+        _weights.attn_v_b.at(layer_idx) = std::move(tensor);
+    } else if (name == "attn_o_w") {
+        _weights.attn_o_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "mlp_norm_w") {
+        _weights.mlp_norm_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "mlp_gate_w") {
+        _weights.mlp_gate_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "mlp_up_w") {
+        _weights.mlp_up_w.at(layer_idx) = std::move(tensor);
+    } else if (name == "mlp_down_w") {
+        _weights.mlp_down_w.at(layer_idx) = std::move(tensor);
+    } else {
+        throw std::invalid_argument("Unknown per-layer Qwen2 weight: " + name);
+    }
+}
 
 Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id,
              std::optional<size_t> page_size, size_t pool_pages)

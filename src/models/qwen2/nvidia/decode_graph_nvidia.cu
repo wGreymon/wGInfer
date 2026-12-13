@@ -83,6 +83,10 @@ public:
         release_all();
     }
 
+    void invalidate() override {
+        reset_graph();
+    }
+
     std::optional<int64_t> try_infer_greedy(
         const ModelMeta &meta,
         const ModelWeights &weights,

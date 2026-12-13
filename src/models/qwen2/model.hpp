@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace wginfer::models::qwen2 {
@@ -147,6 +148,9 @@ public:
     ModelWeights &weights() { return _weights; }
     const ModelWeights &weights() const { return _weights; }
     const ModelMeta &meta() const { return _meta; }
+
+    void setWeight(const std::string &name, tensor_t tensor);
+    void setLayerWeight(const std::string &name, size_t layer_idx, tensor_t tensor);
 
     // 前向传播：返回 logits
     tensor_t forward(tensor_t input_ids, size_t seqlen, size_t total_len);
