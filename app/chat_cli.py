@@ -6,7 +6,7 @@ import urllib.request
 from typing import Any, Dict, List
 
 
-def post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def post_json(url: str, payload: Dict[str, Any], timeout: float = 300.0) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -14,12 +14,12 @@ def post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw)
 
 
-def stream_sse(url: str, payload: Dict[str, Any]):
+def stream_sse(url: str, payload: Dict[str, Any], timeout: float = 300.0):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -30,7 +30,7 @@ def stream_sse(url: str, payload: Dict[str, Any]):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8").strip()
             if not line.startswith("data: "):
@@ -50,6 +50,7 @@ def request_assistant_reply(
     top_p: float,
     temperature: float,
     stream: bool,
+    timeout: float = 300.0,
 ) -> str:
     payload = {
         "model": model_name,
@@ -62,11 +63,11 @@ def request_assistant_reply(
     }
 
     if not stream:
-        obj = post_json(url, payload)
+        obj = post_json(url, payload, timeout=timeout)
         return obj["choices"][0]["message"]["content"]
 
     pieces: List[str] = []
-    for chunk in stream_sse(url, payload):
+    for chunk in stream_sse(url, payload, timeout=timeout):
         choices = chunk.get("choices", [])
         if not choices:
             continue
@@ -90,6 +91,7 @@ def parse_args():
     parser.add_argument("--top-p", default=1.0, type=float)
     parser.add_argument("--temperature", default=1.0, type=float)
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--timeout", default=300.0, type=float)
     return parser.parse_args()
 
 
@@ -123,8 +125,7 @@ def main():
 
         history.append({"role": "user", "content": user_text})
         try:
-            if not args.stream:
-                print("Assistant: ", end="")
+            print("Assistant: ", end="", flush=True)
             reply = request_assistant_reply(
                 url=args.url,
                 model_name=args.model,
@@ -134,6 +135,7 @@ def main():
                 top_p=args.top_p,
                 temperature=args.temperature,
                 stream=args.stream,
+                timeout=args.timeout,
             )
             if not args.stream:
                 print(reply)
