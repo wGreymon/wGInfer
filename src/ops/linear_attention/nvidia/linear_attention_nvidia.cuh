@@ -21,5 +21,6 @@ void linear_attention(
     size_t seqlen,
     size_t nhead,
     size_t kdim,
-    size_t vdim);
+    size_t vdim,
+    wginferStream_t stream = nullptr);
 }
