@@ -3,7 +3,10 @@
 #include "../../../utils.hpp"
 #include "../../../utils/gpu_utils.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -1623,6 +1626,444 @@ bool try_linear_attn_decode_fused(
             out_gated, conv_state, recurrent_state, qkv_cur, z_cur, a_cur, b_cur,
             conv_w, a_log, dt_bias, norm_w, a_log_dtype, dt_bias_dtype,
             value_heads, qk_eps, q_scale, norm_eps, cuda_stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+} // namespace
+
+namespace {
+
+struct alignas(16) GemvNormSync {
+    float sum_sq;
+    unsigned int done_blocks;
+};
+
+__device__ __forceinline__ uint4 load_cs_u4(const uint4 *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint4 load_cg_u4(const uint4 *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+#else
+    const volatile uint32_t *vp = reinterpret_cast<const volatile uint32_t *>(ptr);
+    return make_uint4(vp[0], vp[1], vp[2], vp[3]);
+#endif
+}
+
+__device__ __forceinline__ float load_cg_f32(const float *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const volatile float *>(ptr);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ float dot_16bit_u4(uint4 a, uint4 b) {
+    float acc = 0.0f;
+    if constexpr (std::is_same_v<T, half>) {
+        const half2 *ap = reinterpret_cast<const half2 *>(&a);
+        const half2 *bp = reinterpret_cast<const half2 *>(&b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 af = __half22float2(ap[i]);
+            const float2 bf = __half22float2(bp[i]);
+            acc = fmaf(af.x, bf.x, acc);
+            acc = fmaf(af.y, bf.y, acc);
+        }
+    } else {
+        const __nv_bfloat162 *ap = reinterpret_cast<const __nv_bfloat162 *>(&a);
+        const __nv_bfloat162 *bp = reinterpret_cast<const __nv_bfloat162 *>(&b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 af = __bfloat1622float2(ap[i]);
+            const float2 bf = __bfloat1622float2(bp[i]);
+            acc = fmaf(af.x, bf.x, acc);
+            acc = fmaf(af.y, bf.y, acc);
+        }
+    }
+    return acc;
+}
+
+template <int THREADS_PER_ROW>
+__device__ __forceinline__ float subwarp_reduce_sum(float val) {
+#pragma unroll
+    for (int off = THREADS_PER_ROW / 2; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xffffffff, val, off, THREADS_PER_ROW);
+    }
+    return val;
+}
+
+template <typename T, int BLOCK_THREADS, int THREADS_PER_ROW, int UNROLL>
+__global__ void decode_gemv_swiglu_kernel(
+    T *__restrict__ out,
+    const T *__restrict__ x,
+    const T *__restrict__ gate_up_w,
+    size_t di,
+    size_t K) {
+    constexpr int kGroups = BLOCK_THREADS / THREADS_PER_ROW;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int group = tid / THREADS_PER_ROW;
+    const int lane = tid % THREADS_PER_ROW;
+    const size_t row = static_cast<size_t>(blockIdx.x) * kGroups + static_cast<size_t>(group);
+    if (row >= di) {
+        return;
+    }
+
+    const size_t k_u4 = K / 8;
+    const uint4 *x_u4 = reinterpret_cast<const uint4 *>(x);
+    const uint4 *w_u4 = reinterpret_cast<const uint4 *>(gate_up_w);
+    const uint4 *w_gate_row = w_u4 + row * k_u4;
+    const uint4 *w_up_row = w_u4 + (di + row) * k_u4;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    size_t p = static_cast<size_t>(lane);
+    for (; p + static_cast<size_t>(UNROLL - 1) * THREADS_PER_ROW < k_u4; p += static_cast<size_t>(UNROLL) * THREADS_PER_ROW) {
+        uint4 xv[UNROLL], gw[UNROLL], uw[UNROLL];
+#pragma unroll
+        for (int s = 0; s < UNROLL; ++s) {
+            xv[s] = x_u4[p + static_cast<size_t>(s) * THREADS_PER_ROW];
+        }
+#pragma unroll
+        for (int s = 0; s < UNROLL; ++s) {
+            gw[s] = load_cs_u4(w_gate_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+            uw[s] = load_cs_u4(w_up_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+        }
+#pragma unroll
+        for (int s = 0; s < UNROLL; ++s) {
+            g_acc += dot_16bit_u4<T>(xv[s], gw[s]);
+            u_acc += dot_16bit_u4<T>(xv[s], uw[s]);
+        }
+    }
+    for (; p < k_u4; p += THREADS_PER_ROW) {
+        const uint4 xv = x_u4[p];
+        g_acc += dot_16bit_u4<T>(xv, load_cs_u4(w_gate_row + p));
+        u_acc += dot_16bit_u4<T>(xv, load_cs_u4(w_up_row + p));
+    }
+
+    g_acc = subwarp_reduce_sum<THREADS_PER_ROW>(g_acc);
+    u_acc = subwarp_reduce_sum<THREADS_PER_ROW>(u_acc);
+    if (lane == 0) {
+        const float gr = to_float(from_float<T>(g_acc));
+        const float ur = to_float(from_float<T>(u_acc));
+        out[row] = from_float<T>(ur * gr / (1.0f + __expf(-gr)));
+    }
+}
+
+template <typename T, int BLOCK_THREADS, int THREADS_PER_ROW, int UNROLL>
+__global__ void decode_gemv_plain_kernel(
+    T *__restrict__ out,
+    const T *__restrict__ x,
+    const T *__restrict__ weight,
+    size_t N,
+    size_t K) {
+    constexpr int kGroups = BLOCK_THREADS / THREADS_PER_ROW;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int group = tid / THREADS_PER_ROW;
+    const int lane = tid % THREADS_PER_ROW;
+    const size_t row = static_cast<size_t>(blockIdx.x) * kGroups + static_cast<size_t>(group);
+    if (row >= N) {
+        return;
+    }
+
+    const size_t k_u4 = K / 8;
+    const uint4 *x_u4 = reinterpret_cast<const uint4 *>(x);
+    const uint4 *w_row = reinterpret_cast<const uint4 *>(weight) + row * k_u4;
+
+    float acc = 0.0f;
+    size_t p = static_cast<size_t>(lane);
+    for (; p + static_cast<size_t>(UNROLL - 1) * THREADS_PER_ROW < k_u4; p += static_cast<size_t>(UNROLL) * THREADS_PER_ROW) {
+        uint4 xv[UNROLL], wv[UNROLL];
+#pragma unroll
+        for (int s = 0; s < UNROLL; ++s) {
+            xv[s] = x_u4[p + static_cast<size_t>(s) * THREADS_PER_ROW];
+            wv[s] = load_cs_u4(w_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+        }
+#pragma unroll
+        for (int s = 0; s < UNROLL; ++s) {
+            acc += dot_16bit_u4<T>(xv[s], wv[s]);
+        }
+    }
+    for (; p < k_u4; p += THREADS_PER_ROW) {
+        acc += dot_16bit_u4<T>(x_u4[p], load_cs_u4(w_row + p));
+    }
+
+    acc = subwarp_reduce_sum<THREADS_PER_ROW>(acc);
+    if (lane == 0) {
+        out[row] = from_float<T>(acc);
+    }
+}
+
+template <typename T, int BLOCK_THREADS, int THREADS_PER_ROW, int UNROLL>
+__global__ void decode_gemv_add_rms_norm_kernel(
+    T *__restrict__ x_norm_out,
+    T *__restrict__ residual,
+    const T *__restrict__ x_in,
+    const T *__restrict__ weight,
+    const T *__restrict__ norm_w,
+    GemvNormSync *__restrict__ sync,
+    size_t N,
+    size_t K,
+    float eps) {
+    constexpr int kGroups = BLOCK_THREADS / THREADS_PER_ROW;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int group = tid / THREADS_PER_ROW;
+    const int lane = tid % THREADS_PER_ROW;
+    const size_t k_u4 = K / 8;
+    const uint4 *x_u4 = reinterpret_cast<const uint4 *>(x_in);
+    const uint4 *w_u4 = reinterpret_cast<const uint4 *>(weight);
+
+    __shared__ float s_block_sq[kGroups];
+    float local_sq = 0.0f;
+    bool wrote = false;
+
+    for (size_t row = static_cast<size_t>(blockIdx.x) * kGroups + static_cast<size_t>(group);
+         row < N;
+         row += static_cast<size_t>(gridDim.x) * kGroups) {
+        const uint4 *w_row = w_u4 + row * k_u4;
+        float acc = 0.0f;
+        size_t p = static_cast<size_t>(lane);
+        for (; p + static_cast<size_t>(UNROLL - 1) * THREADS_PER_ROW < k_u4;
+             p += static_cast<size_t>(UNROLL) * THREADS_PER_ROW) {
+            uint4 xv[UNROLL], wv[UNROLL];
+#pragma unroll
+            for (int s = 0; s < UNROLL; ++s) {
+                xv[s] = x_u4[p + static_cast<size_t>(s) * THREADS_PER_ROW];
+                wv[s] = load_cs_u4(w_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+            }
+#pragma unroll
+            for (int s = 0; s < UNROLL; ++s) {
+                acc += dot_16bit_u4<T>(xv[s], wv[s]);
+            }
+        }
+        for (; p < k_u4; p += THREADS_PER_ROW) {
+            acc += dot_16bit_u4<T>(x_u4[p], load_cs_u4(w_row + p));
+        }
+        acc = subwarp_reduce_sum<THREADS_PER_ROW>(acc);
+        if (lane == 0) {
+            const float proj = to_float(from_float<T>(acc));
+            const T updated = from_float<T>(to_float(residual[row]) + proj);
+            residual[row] = updated;
+            const float uf = to_float(updated);
+            local_sq += uf * uf;
+            wrote = true;
+        }
+    }
+
+    if (lane == 0) {
+        s_block_sq[group] = local_sq;
+        if (wrote) {
+            __threadfence();
+        }
+    }
+    __syncthreads();
+
+    __shared__ bool is_last_block;
+    __shared__ float s_inv_rms;
+    if (tid == 0) {
+        float block_sq = 0.0f;
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+            block_sq += s_block_sq[g];
+        }
+        atomicAdd(&sync->sum_sq, block_sq);
+        __threadfence();
+        const unsigned int done = atomicAdd(&sync->done_blocks, 1u) + 1u;
+        const bool last = (done == gridDim.x);
+        is_last_block = last;
+        if (last) {
+            const float total_sq = load_cg_f32(&sync->sum_sq);
+            sync->sum_sq = 0.0f;
+            sync->done_blocks = 0u;
+            __threadfence();
+            s_inv_rms = rsqrtf(total_sq / static_cast<float>(N) + eps);
+        }
+    }
+    __syncthreads();
+
+    if (is_last_block) {
+        const float inv_rms = s_inv_rms;
+        const size_t n_u4 = N / 8;
+        const uint4 *res_u4 = reinterpret_cast<const uint4 *>(residual);
+        const uint4 *nw_u4 = reinterpret_cast<const uint4 *>(norm_w);
+        uint4 *out_u4 = reinterpret_cast<uint4 *>(x_norm_out);
+        for (size_t p = static_cast<size_t>(tid); p < n_u4; p += BLOCK_THREADS) {
+            const uint4 rv = load_cg_u4(res_u4 + p);
+            const uint4 wv = nw_u4[p];
+            const T *rp = reinterpret_cast<const T *>(&rv);
+            const T *wp = reinterpret_cast<const T *>(&wv);
+            uint4 ov;
+            T *op = reinterpret_cast<T *>(&ov);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                op[j] = from_float<T>(to_float(rp[j]) * to_float(wp[j]) * inv_rms);
+            }
+            out_u4[p] = ov;
+        }
+    }
+}
+
+} // namespace
+
+namespace wginfer::models::qwen3_5::nvidia {
+
+bool try_decode_gemv_swiglu(
+    std::byte *out,
+    const std::byte *x,
+    const std::byte *gate_up_w,
+    wginferDataType_t dtype,
+    size_t di,
+    size_t K,
+    wginferStream_t stream) {
+    if (dtype != WGINFER_DTYPE_BF16 && dtype != WGINFER_DTYPE_F16) {
+        return false;
+    }
+    if (!out || !x || !gate_up_w || di == 0 || (di % 4) != 0 || K < 256 || (K % 256) != 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(gate_up_w) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(out) & 0x1) != 0) {
+        return false;
+    }
+
+    constexpr int kBlock = 128;
+    constexpr int kThreadsPerRow = 16;
+    constexpr int kGroups = kBlock / kThreadsPerRow;
+    const int grid = static_cast<int>(CEIL(di, static_cast<size_t>(kGroups)));
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (dtype == WGINFER_DTYPE_F16) {
+        decode_gemv_swiglu_kernel<half, kBlock, kThreadsPerRow, 4><<<grid, kBlock, 0, cuda_stream>>>(
+            reinterpret_cast<half *>(out), reinterpret_cast<const half *>(x),
+            reinterpret_cast<const half *>(gate_up_w), di, K);
+    } else {
+        decode_gemv_swiglu_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, 4><<<grid, kBlock, 0, cuda_stream>>>(
+            reinterpret_cast<__nv_bfloat16 *>(out), reinterpret_cast<const __nv_bfloat16 *>(x),
+            reinterpret_cast<const __nv_bfloat16 *>(gate_up_w), di, K);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool try_decode_gemv_add_rms_norm(
+    std::byte *x_norm_out,
+    std::byte *residual,
+    const std::byte *x_in,
+    const std::byte *weight,
+    const std::byte *norm_w,
+    std::byte *sync_ws,
+    wginferDataType_t dtype,
+    size_t N,
+    size_t K,
+    float eps,
+    wginferStream_t stream) {
+    if (dtype != WGINFER_DTYPE_BF16 && dtype != WGINFER_DTYPE_F16) {
+        return false;
+    }
+    if (!x_norm_out || !residual || !x_in || !weight || !norm_w || !sync_ws) {
+        return false;
+    }
+    if (N < 8 || (N % 8) != 0 || K < 256 || (K % 256) != 0) {
+        return false;
+    }
+    const uintptr_t u4_bits =
+        reinterpret_cast<uintptr_t>(x_norm_out) |
+        reinterpret_cast<uintptr_t>(residual) |
+        reinterpret_cast<uintptr_t>(x_in) |
+        reinterpret_cast<uintptr_t>(weight) |
+        reinterpret_cast<uintptr_t>(norm_w);
+    if ((u4_bits & 0xF) != 0 || (reinterpret_cast<uintptr_t>(sync_ws) & 0x7) != 0) {
+        return false;
+    }
+
+    constexpr int kBlock = 256;
+    constexpr int kThreadsPerRow = 32;
+    constexpr int kGroups = kBlock / kThreadsPerRow;
+    const int grid = static_cast<int>(std::min<size_t>(N / kGroups, 256));
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto *sync_ptr = reinterpret_cast<GemvNormSync *>(sync_ws);
+    if (dtype == WGINFER_DTYPE_F16) {
+        decode_gemv_add_rms_norm_kernel<half, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+            reinterpret_cast<half *>(x_norm_out), reinterpret_cast<half *>(residual),
+            reinterpret_cast<const half *>(x_in), reinterpret_cast<const half *>(weight),
+            reinterpret_cast<const half *>(norm_w), sync_ptr, N, K, eps);
+    } else {
+        decode_gemv_add_rms_norm_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+            reinterpret_cast<__nv_bfloat16 *>(x_norm_out), reinterpret_cast<__nv_bfloat16 *>(residual),
+            reinterpret_cast<const __nv_bfloat16 *>(x_in), reinterpret_cast<const __nv_bfloat16 *>(weight),
+            reinterpret_cast<const __nv_bfloat16 *>(norm_w), sync_ptr, N, K, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool try_decode_gemv(
+    std::byte *out,
+    const std::byte *x,
+    const std::byte *weight,
+    wginferDataType_t dtype,
+    size_t N,
+    size_t K,
+    wginferStream_t stream) {
+    if (dtype != WGINFER_DTYPE_BF16 && dtype != WGINFER_DTYPE_F16) {
+        return false;
+    }
+    if (!out || !x || !weight || N == 0 || K < 256 || (K % 256) != 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(weight) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(out) & 0x1) != 0) {
+        return false;
+    }
+
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (N <= 6144) {
+        constexpr int kBlock = 256;
+        constexpr int kThreadsPerRow = 16;
+        constexpr int kGroups = kBlock / kThreadsPerRow;
+        const int grid = static_cast<int>(CEIL(N, static_cast<size_t>(kGroups)));
+        if (dtype == WGINFER_DTYPE_F16) {
+            decode_gemv_plain_kernel<half, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+                reinterpret_cast<half *>(out), reinterpret_cast<const half *>(x),
+                reinterpret_cast<const half *>(weight), N, K);
+        } else {
+            decode_gemv_plain_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+                reinterpret_cast<__nv_bfloat16 *>(out), reinterpret_cast<const __nv_bfloat16 *>(x),
+                reinterpret_cast<const __nv_bfloat16 *>(weight), N, K);
+        }
+    } else {
+        constexpr int kBlock = 128;
+        constexpr int kThreadsPerRow = 16;
+        constexpr int kGroups = kBlock / kThreadsPerRow;
+        const int grid = static_cast<int>(CEIL(N, static_cast<size_t>(kGroups)));
+        if (dtype == WGINFER_DTYPE_F16) {
+            decode_gemv_plain_kernel<half, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+                reinterpret_cast<half *>(out), reinterpret_cast<const half *>(x),
+                reinterpret_cast<const half *>(weight), N, K);
+        } else {
+            decode_gemv_plain_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+                reinterpret_cast<__nv_bfloat16 *>(out), reinterpret_cast<const __nv_bfloat16 *>(x),
+                reinterpret_cast<const __nv_bfloat16 *>(weight), N, K);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

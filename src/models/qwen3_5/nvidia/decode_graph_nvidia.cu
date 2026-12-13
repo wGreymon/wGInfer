@@ -805,6 +805,8 @@ private:
         _d_max_val = Tensor::create({1}, meta.dtype, WGINFER_DEVICE_NVIDIA, _device_id);
         _d_argmax_ws = Tensor::create({std::max<size_t>(1, ops::nvidia::argmax_workspace_bytes(meta.voc))},
                                       WGINFER_DTYPE_BYTE, WGINFER_DEVICE_NVIDIA, _device_id);
+        _d_gemv_norm_ws = Tensor::create({16}, WGINFER_DTYPE_BYTE, WGINFER_DEVICE_NVIDIA, _device_id);
+        CUDA_CHECK(cudaMemsetAsync(_d_gemv_norm_ws->data(), 0, 16, _stream));
         ensure_mode_buffers(meta, has_linear, has_full);
         _buffers_ready = true;
     }
@@ -842,13 +844,24 @@ private:
             meta.dtype, meta.hs, meta.epsilon, reinterpret_cast<cudaStream_t>(stream));
 
         for (size_t l = 0; l < meta.nlayer; ++l) {
+            const tensor_t *attn_out_tensor = nullptr;
+            const tensor_t *o_proj_w = nullptr;
             if (layer_types[l] == LayerType::LinearAttention) {
                 const std::byte *qkv_ptr = nullptr;
                 const std::byte *z_ptr = nullptr;
                 const std::byte *a_ptr = nullptr;
                 const std::byte *b_ptr = nullptr;
                 if (packed_lin_weights[l]) {
-                    ops::linear(_d_lin_packed, _d_x_norm, packed_lin_weights[l], nullptr, stream);
+                    if (!nvidia::try_decode_gemv(
+                            _d_lin_packed->data(),
+                            _d_x_norm->data(),
+                            packed_lin_weights[l]->data(),
+                            meta.dtype,
+                            packed_lin_weights[l]->shape()[0],
+                            meta.hs,
+                            stream)) {
+                        ops::linear(_d_lin_packed, _d_x_norm, packed_lin_weights[l], nullptr, stream);
+                    }
                     qkv_ptr = _d_lin_packed->data();
                     z_ptr = qkv_ptr + qkv_dim * elem_size;
                     a_ptr = qkv_ptr + (qkv_dim + val_dim) * elem_size;
@@ -949,13 +962,23 @@ private:
                         stream);
                 }
 
-                ops::linear(_d_attn_proj, _d_lin_gated_flat, weights.linear_attn_o_w[l], nullptr, stream);
+                attn_out_tensor = &_d_lin_gated_flat;
+                o_proj_w = &weights.linear_attn_o_w[l];
             } else {
                 const std::byte *q_ptr = nullptr;
                 const std::byte *k_ptr = nullptr;
                 const std::byte *v_ptr = nullptr;
                 if (packed_full_weights[l]) {
-                    ops::linear(_d_full_qkv, _d_x_norm, packed_full_weights[l], nullptr, stream);
+                    if (!nvidia::try_decode_gemv(
+                            _d_full_qkv->data(),
+                            _d_x_norm->data(),
+                            packed_full_weights[l]->data(),
+                            meta.dtype,
+                            packed_full_weights[l]->shape()[0],
+                            meta.hs,
+                            stream)) {
+                        ops::linear(_d_full_qkv, _d_x_norm, packed_full_weights[l], nullptr, stream);
+                    }
                     q_ptr = _d_full_qkv->data();
                     k_ptr = q_ptr + q_dim * elem_size;
                     v_ptr = k_ptr + kv_dim * elem_size;
@@ -1005,29 +1028,66 @@ private:
                     stream,
                     _d_full_gate->data());
 
-                ops::linear(_d_attn_proj, _d_full_gated, weights.full_attn_o_w[l], nullptr, stream);
+                attn_out_tensor = &_d_full_gated;
+                o_proj_w = &weights.full_attn_o_w[l];
             }
 
-            ops::nvidia::fused_add_rms_norm(_d_x_norm->data(), _d_x->data(), _d_attn_proj->data(),
-                                            weights.mlp_norm_w[l]->data(), meta.dtype, 1, meta.hs,
-                                            meta.epsilon, stream);
+            if (!nvidia::try_decode_gemv_add_rms_norm(
+                    _d_x_norm->data(),
+                    _d_x->data(),
+                    (*attn_out_tensor)->data(),
+                    (*o_proj_w)->data(),
+                    weights.mlp_norm_w[l]->data(),
+                    _d_gemv_norm_ws->data(),
+                    meta.dtype,
+                    meta.hs,
+                    (*o_proj_w)->shape()[1],
+                    meta.epsilon,
+                    stream)) {
+                ops::linear(_d_attn_proj, *attn_out_tensor, *o_proj_w, nullptr, stream);
+                ops::nvidia::fused_add_rms_norm(_d_x_norm->data(), _d_x->data(), _d_attn_proj->data(),
+                                                weights.mlp_norm_w[l]->data(), meta.dtype, 1, meta.hs,
+                                                meta.epsilon, stream);
+            }
 
             if (packed_mlp_weights[l]) {
-                ops::linear(_d_gate_up, _d_x_norm, packed_mlp_weights[l], nullptr, stream);
-                ops::nvidia::swiglu(_d_gate->data(), _d_gate_up->data(),
-                                    _d_gate_up->data() + meta.di * elem_size,
-                                    meta.dtype, meta.di, stream);
+                if (!nvidia::try_decode_gemv_swiglu(
+                        _d_gate->data(),
+                        _d_x_norm->data(),
+                        packed_mlp_weights[l]->data(),
+                        meta.dtype,
+                        meta.di,
+                        meta.hs,
+                        stream)) {
+                    ops::linear(_d_gate_up, _d_x_norm, packed_mlp_weights[l], nullptr, stream);
+                    ops::nvidia::swiglu(_d_gate->data(), _d_gate_up->data(),
+                                        _d_gate_up->data() + meta.di * elem_size,
+                                        meta.dtype, meta.di, stream);
+                }
             } else {
                 ops::linear(_d_gate, _d_x_norm, weights.mlp_gate_w[l], nullptr, stream);
                 ops::linear(_d_up, _d_x_norm, weights.mlp_up_w[l], nullptr, stream);
                 ops::nvidia::swiglu(_d_gate->data(), _d_gate->data(), _d_up->data(), meta.dtype, meta.di, stream);
             }
 
-            ops::linear(_d_mlp_out, _d_gate, weights.mlp_down_w[l], nullptr, stream);
             const auto &next_norm = (l + 1 < meta.nlayer) ? weights.attn_norm_w[l + 1] : weights.out_norm_w;
-            ops::nvidia::fused_add_rms_norm(_d_x_norm->data(), _d_x->data(), _d_mlp_out->data(),
-                                            next_norm->data(), meta.dtype, 1, meta.hs,
-                                            meta.epsilon, stream);
+            if (!nvidia::try_decode_gemv_add_rms_norm(
+                    _d_x_norm->data(),
+                    _d_x->data(),
+                    _d_gate->data(),
+                    weights.mlp_down_w[l]->data(),
+                    next_norm->data(),
+                    _d_gemv_norm_ws->data(),
+                    meta.dtype,
+                    meta.hs,
+                    meta.di,
+                    meta.epsilon,
+                    stream)) {
+                ops::linear(_d_mlp_out, _d_gate, weights.mlp_down_w[l], nullptr, stream);
+                ops::nvidia::fused_add_rms_norm(_d_x_norm->data(), _d_x->data(), _d_mlp_out->data(),
+                                                next_norm->data(), meta.dtype, 1, meta.hs,
+                                                meta.epsilon, stream);
+            }
         }
 
         const tensor_t &out_embed = weights.out_embed ? weights.out_embed : weights.in_embed;
@@ -1091,6 +1151,7 @@ private:
         _d_max_idx.reset();
         _d_max_val.reset();
         _d_argmax_ws.reset();
+        _d_gemv_norm_ws.reset();
 
         _d_full_qkv.reset();
         _d_full_q.reset();
@@ -1150,6 +1211,7 @@ private:
     tensor_t _d_max_idx;
     tensor_t _d_max_val;
     tensor_t _d_argmax_ws;
+    tensor_t _d_gemv_norm_ws;
 
     tensor_t _d_full_qkv;
     tensor_t _d_full_q;

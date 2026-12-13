@@ -159,4 +159,35 @@ bool try_linear_attn_decode_fused(
     float norm_eps,
     wginferStream_t stream = nullptr);
 
+bool try_decode_gemv_swiglu(
+    std::byte *out,
+    const std::byte *x,
+    const std::byte *gate_up_w,
+    wginferDataType_t dtype,
+    size_t di,
+    size_t K,
+    wginferStream_t stream = nullptr);
+
+bool try_decode_gemv_add_rms_norm(
+    std::byte *x_norm_out,
+    std::byte *residual,
+    const std::byte *x_in,
+    const std::byte *weight,
+    const std::byte *norm_w,
+    std::byte *sync_ws,
+    wginferDataType_t dtype,
+    size_t N,
+    size_t K,
+    float eps,
+    wginferStream_t stream = nullptr);
+
+bool try_decode_gemv(
+    std::byte *out,
+    const std::byte *x,
+    const std::byte *weight,
+    wginferDataType_t dtype,
+    size_t N,
+    size_t K,
+    wginferStream_t stream = nullptr);
+
 } // namespace wginfer::models::qwen3_5::nvidia
