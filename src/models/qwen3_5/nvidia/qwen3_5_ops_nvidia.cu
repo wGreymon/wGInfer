@@ -1640,17 +1640,13 @@ struct alignas(16) GemvNormSync {
     unsigned int done_blocks;
 };
 
-__device__ __forceinline__ uint4 load_cs_u4(const uint4 *ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
-    return v;
-#else
-    return *ptr;
-#endif
-}
+struct alignas(16) GemvArgmaxSync {
+    unsigned int done_blocks;
+    unsigned int pad[3];
+};
+
+constexpr size_t kDecodeGemvAddNormMaxBlocks = 144;
+constexpr size_t kDecodeGemvArgmaxMaxBlocks = 288;
 
 __device__ __forceinline__ uint4 load_cg_u4(const uint4 *ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1672,6 +1668,16 @@ __device__ __forceinline__ float load_cg_f32(const float *ptr) {
     return v;
 #else
     return *reinterpret_cast<const volatile float *>(ptr);
+#endif
+}
+
+__device__ __forceinline__ int64_t load_cg_i64(const int64_t *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int64_t v;
+    asm volatile("ld.global.cg.s64 %0, [%1];" : "=l"(v) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const volatile int64_t *>(ptr);
 #endif
 }
 
@@ -1704,9 +1710,19 @@ __device__ __forceinline__ float dot_16bit_u4(uint4 a, uint4 b) {
 
 template <int THREADS_PER_ROW>
 __device__ __forceinline__ float subwarp_reduce_sum(float val) {
+    static_assert(THREADS_PER_ROW > 0 && THREADS_PER_ROW <= 32 &&
+                  (THREADS_PER_ROW & (THREADS_PER_ROW - 1)) == 0);
+    unsigned int mask;
+    if constexpr (THREADS_PER_ROW == 32) {
+        mask = 0xffffffffu;
+    } else {
+        const unsigned int lane_in_warp = static_cast<unsigned int>(threadIdx.x) & 31u;
+        const unsigned int subwarp_shift = lane_in_warp & ~static_cast<unsigned int>(THREADS_PER_ROW - 1);
+        mask = ((1u << THREADS_PER_ROW) - 1u) << subwarp_shift;
+    }
 #pragma unroll
     for (int off = THREADS_PER_ROW / 2; off > 0; off >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, off, THREADS_PER_ROW);
+        val += __shfl_xor_sync(mask, val, off, THREADS_PER_ROW);
     }
     return val;
 }
@@ -1744,8 +1760,8 @@ __global__ void decode_gemv_swiglu_kernel(
         }
 #pragma unroll
         for (int s = 0; s < UNROLL; ++s) {
-            gw[s] = load_cs_u4(w_gate_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
-            uw[s] = load_cs_u4(w_up_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+            gw[s] = w_gate_row[p + static_cast<size_t>(s) * THREADS_PER_ROW];
+            uw[s] = w_up_row[p + static_cast<size_t>(s) * THREADS_PER_ROW];
         }
 #pragma unroll
         for (int s = 0; s < UNROLL; ++s) {
@@ -1755,8 +1771,8 @@ __global__ void decode_gemv_swiglu_kernel(
     }
     for (; p < k_u4; p += THREADS_PER_ROW) {
         const uint4 xv = x_u4[p];
-        g_acc += dot_16bit_u4<T>(xv, load_cs_u4(w_gate_row + p));
-        u_acc += dot_16bit_u4<T>(xv, load_cs_u4(w_up_row + p));
+        g_acc += dot_16bit_u4<T>(xv, w_gate_row[p]);
+        u_acc += dot_16bit_u4<T>(xv, w_up_row[p]);
     }
 
     g_acc = subwarp_reduce_sum<THREADS_PER_ROW>(g_acc);
@@ -1795,7 +1811,7 @@ __global__ void decode_gemv_plain_kernel(
 #pragma unroll
         for (int s = 0; s < UNROLL; ++s) {
             xv[s] = x_u4[p + static_cast<size_t>(s) * THREADS_PER_ROW];
-            wv[s] = load_cs_u4(w_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+            wv[s] = w_row[p + static_cast<size_t>(s) * THREADS_PER_ROW];
         }
 #pragma unroll
         for (int s = 0; s < UNROLL; ++s) {
@@ -1803,7 +1819,7 @@ __global__ void decode_gemv_plain_kernel(
         }
     }
     for (; p < k_u4; p += THREADS_PER_ROW) {
-        acc += dot_16bit_u4<T>(x_u4[p], load_cs_u4(w_row + p));
+        acc += dot_16bit_u4<T>(x_u4[p], w_row[p]);
     }
 
     acc = subwarp_reduce_sum<THREADS_PER_ROW>(acc);
@@ -1847,7 +1863,7 @@ __global__ void decode_gemv_add_rms_norm_kernel(
 #pragma unroll
             for (int s = 0; s < UNROLL; ++s) {
                 xv[s] = x_u4[p + static_cast<size_t>(s) * THREADS_PER_ROW];
-                wv[s] = load_cs_u4(w_row + p + static_cast<size_t>(s) * THREADS_PER_ROW);
+                wv[s] = w_row[p + static_cast<size_t>(s) * THREADS_PER_ROW];
             }
 #pragma unroll
             for (int s = 0; s < UNROLL; ++s) {
@@ -1855,7 +1871,7 @@ __global__ void decode_gemv_add_rms_norm_kernel(
             }
         }
         for (; p < k_u4; p += THREADS_PER_ROW) {
-            acc += dot_16bit_u4<T>(x_u4[p], load_cs_u4(w_row + p));
+            acc += dot_16bit_u4<T>(x_u4[p], w_row[p]);
         }
         acc = subwarp_reduce_sum<THREADS_PER_ROW>(acc);
         if (lane == 0) {
@@ -1994,19 +2010,19 @@ bool try_decode_gemv_add_rms_norm(
         return false;
     }
 
-    constexpr int kBlock = 256;
-    constexpr int kThreadsPerRow = 32;
+    constexpr int kBlock = 128;
+    constexpr int kThreadsPerRow = 16;
     constexpr int kGroups = kBlock / kThreadsPerRow;
-    const int grid = static_cast<int>(std::min<size_t>(N / kGroups, 256));
+    const int grid = static_cast<int>(std::min<size_t>(N / kGroups, kDecodeGemvAddNormMaxBlocks));
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     auto *sync_ptr = reinterpret_cast<GemvNormSync *>(sync_ws);
     if (dtype == WGINFER_DTYPE_F16) {
-        decode_gemv_add_rms_norm_kernel<half, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+        decode_gemv_add_rms_norm_kernel<half, kBlock, kThreadsPerRow, 4><<<grid, kBlock, 0, cuda_stream>>>(
             reinterpret_cast<half *>(x_norm_out), reinterpret_cast<half *>(residual),
             reinterpret_cast<const half *>(x_in), reinterpret_cast<const half *>(weight),
             reinterpret_cast<const half *>(norm_w), sync_ptr, N, K, eps);
     } else {
-        decode_gemv_add_rms_norm_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, 2><<<grid, kBlock, 0, cuda_stream>>>(
+        decode_gemv_add_rms_norm_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, 4><<<grid, kBlock, 0, cuda_stream>>>(
             reinterpret_cast<__nv_bfloat16 *>(x_norm_out), reinterpret_cast<__nv_bfloat16 *>(residual),
             reinterpret_cast<const __nv_bfloat16 *>(x_in), reinterpret_cast<const __nv_bfloat16 *>(weight),
             reinterpret_cast<const __nv_bfloat16 *>(norm_w), sync_ptr, N, K, eps);
@@ -2064,6 +2080,248 @@ bool try_decode_gemv(
                 reinterpret_cast<__nv_bfloat16 *>(out), reinterpret_cast<const __nv_bfloat16 *>(x),
                 reinterpret_cast<const __nv_bfloat16 *>(weight), N, K);
         }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+} // namespace wginfer::models::qwen3_5::nvidia
+
+namespace {
+
+__device__ __forceinline__ bool gemv_argmax_is_better(float val, int64_t idx, float best_val, int64_t best_idx) {
+    if (idx < 0) {
+        return false;
+    }
+    return best_idx < 0 || val > best_val || (val == best_val && idx < best_idx);
+}
+
+__device__ __forceinline__ void gemv_warp_argmax(float local_val, int64_t local_idx, float &max_val, int64_t &max_idx) {
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const float other_val = __shfl_down_sync(0xffffffff, local_val, stride);
+        const int64_t other_idx = __shfl_down_sync(0xffffffff, local_idx, stride);
+        if (gemv_argmax_is_better(other_val, other_idx, local_val, local_idx)) {
+            local_val = other_val;
+            local_idx = other_idx;
+        }
+    }
+    if ((threadIdx.x & 31) == 0) {
+        max_val = local_val;
+        max_idx = local_idx;
+    }
+}
+
+template <int BLOCK_SIZE>
+__device__ __forceinline__ void gemv_block_argmax_reduce(
+    float thread_val,
+    int64_t thread_idx,
+    float &out_val,
+    int64_t &out_idx) {
+    constexpr int warps = BLOCK_SIZE / 32;
+    const int warp_id = static_cast<int>(threadIdx.x) / 32;
+    const int lane_id = static_cast<int>(threadIdx.x) % 32;
+    __shared__ float vals_shared[warps];
+    __shared__ int64_t idxs_shared[warps];
+
+    float warp_val = thread_val;
+    int64_t warp_idx = thread_idx;
+    gemv_warp_argmax(thread_val, thread_idx, warp_val, warp_idx);
+
+    if (lane_id == 0) {
+        vals_shared[warp_id] = warp_val;
+        idxs_shared[warp_id] = warp_idx;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float lane_val = (lane_id < warps) ? vals_shared[lane_id] : -INFINITY;
+        const int64_t lane_idx = (lane_id < warps) ? idxs_shared[lane_id] : -1;
+        gemv_warp_argmax(lane_val, lane_idx, out_val, out_idx);
+    }
+}
+
+template <typename T, int BLOCK_THREADS, int THREADS_PER_ROW, int ROWS_PER_GROUP, int UNROLL>
+__global__ void decode_gemv_argmax_1stage_kernel(
+    int64_t *__restrict__ max_idx_out,
+    const T *__restrict__ x,
+    const T *__restrict__ weight,
+    std::byte *__restrict__ workspace,
+    size_t vocab,
+    size_t K) {
+    constexpr int kGroups = BLOCK_THREADS / THREADS_PER_ROW;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int group = tid / THREADS_PER_ROW;
+    const int lane = tid % THREADS_PER_ROW;
+    const size_t k_u4 = K / 8;
+    const uint4 *x_u4 = reinterpret_cast<const uint4 *>(x);
+    const uint4 *w_u4 = reinterpret_cast<const uint4 *>(weight);
+
+    float local_best_val = -INFINITY;
+    int64_t local_best_idx = -1;
+
+    const size_t stride_rows = static_cast<size_t>(gridDim.x) * kGroups * ROWS_PER_GROUP;
+    for (size_t row_base = (static_cast<size_t>(blockIdx.x) * kGroups + static_cast<size_t>(group)) * ROWS_PER_GROUP;
+         row_base < vocab;
+         row_base += stride_rows) {
+        if (row_base + ROWS_PER_GROUP <= vocab) {
+            float acc[ROWS_PER_GROUP] = {};
+            size_t p = static_cast<size_t>(lane);
+            for (; p + static_cast<size_t>(UNROLL - 1) * THREADS_PER_ROW < k_u4;
+                 p += static_cast<size_t>(UNROLL) * THREADS_PER_ROW) {
+                uint4 xv[UNROLL];
+#pragma unroll
+                for (int s = 0; s < UNROLL; ++s) {
+                    xv[s] = x_u4[p + static_cast<size_t>(s) * THREADS_PER_ROW];
+                }
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                    const uint4 *w_row = w_u4 + (row_base + r) * k_u4;
+                    uint4 wv[UNROLL];
+#pragma unroll
+                    for (int s = 0; s < UNROLL; ++s) {
+                        wv[s] = w_row[p + static_cast<size_t>(s) * THREADS_PER_ROW];
+                    }
+#pragma unroll
+                    for (int s = 0; s < UNROLL; ++s) {
+                        acc[r] += dot_16bit_u4<T>(xv[s], wv[s]);
+                    }
+                }
+            }
+            for (; p < k_u4; p += THREADS_PER_ROW) {
+                const uint4 xv = x_u4[p];
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                    acc[r] += dot_16bit_u4<T>(xv, w_u4[(row_base + r) * k_u4 + p]);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                acc[r] = subwarp_reduce_sum<THREADS_PER_ROW>(acc[r]);
+            }
+            if (lane == 0) {
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                    const float v = to_float(from_float<T>(acc[r]));
+                    const int64_t idx = static_cast<int64_t>(row_base + r);
+                    if (gemv_argmax_is_better(v, idx, local_best_val, local_best_idx)) {
+                        local_best_val = v;
+                        local_best_idx = idx;
+                    }
+                }
+            }
+        } else {
+            for (size_t row = row_base; row < vocab; ++row) {
+                const uint4 *w_row = w_u4 + row * k_u4;
+                float acc = 0.0f;
+                for (size_t p = static_cast<size_t>(lane); p < k_u4; p += THREADS_PER_ROW) {
+                    acc += dot_16bit_u4<T>(x_u4[p], w_row[p]);
+                }
+                acc = subwarp_reduce_sum<THREADS_PER_ROW>(acc);
+                if (lane == 0) {
+                    const float v = to_float(from_float<T>(acc));
+                    const int64_t idx = static_cast<int64_t>(row);
+                    if (gemv_argmax_is_better(v, idx, local_best_val, local_best_idx)) {
+                        local_best_val = v;
+                        local_best_idx = idx;
+                    }
+                }
+            }
+        }
+    }
+
+    float block_val = -INFINITY;
+    int64_t block_idx = -1;
+    gemv_block_argmax_reduce<BLOCK_THREADS>(
+        (lane == 0) ? local_best_val : -INFINITY,
+        (lane == 0) ? local_best_idx : -1,
+        block_val,
+        block_idx);
+
+    auto *sync = reinterpret_cast<GemvArgmaxSync *>(workspace);
+    int64_t *ws_idxs = reinterpret_cast<int64_t *>(workspace + sizeof(GemvArgmaxSync));
+    float *ws_vals = reinterpret_cast<float *>(ws_idxs + gridDim.x);
+
+    __shared__ bool is_last_block;
+    if (tid == 0) {
+        ws_idxs[blockIdx.x] = block_idx;
+        ws_vals[blockIdx.x] = block_val;
+        __threadfence();
+        const unsigned int done = atomicAdd(&sync->done_blocks, 1u) + 1u;
+        const bool last = (done == gridDim.x);
+        is_last_block = last;
+        if (last) {
+            sync->done_blocks = 0u;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+
+    if (is_last_block) {
+        float final_best_val = -INFINITY;
+        int64_t final_best_idx = -1;
+        for (unsigned int b = static_cast<unsigned int>(tid); b < gridDim.x; b += BLOCK_THREADS) {
+            const float v = load_cg_f32(ws_vals + b);
+            const int64_t idx = load_cg_i64(ws_idxs + b);
+            if (gemv_argmax_is_better(v, idx, final_best_val, final_best_idx)) {
+                final_best_val = v;
+                final_best_idx = idx;
+            }
+        }
+        float out_v = -INFINITY;
+        int64_t out_i = -1;
+        gemv_block_argmax_reduce<BLOCK_THREADS>(final_best_val, final_best_idx, out_v, out_i);
+        if (tid == 0) {
+            *max_idx_out = out_i;
+        }
+    }
+}
+
+} // namespace
+
+namespace wginfer::models::qwen3_5::nvidia {
+
+size_t decode_gemv_argmax_workspace_bytes() {
+    return sizeof(GemvArgmaxSync) + kDecodeGemvArgmaxMaxBlocks * (sizeof(int64_t) + sizeof(float));
+}
+
+bool try_decode_gemv_argmax(
+    int64_t *max_idx_out,
+    const std::byte *x,
+    const std::byte *weight,
+    std::byte *workspace,
+    wginferDataType_t dtype,
+    size_t vocab,
+    size_t K,
+    wginferStream_t stream) {
+    if (dtype != WGINFER_DTYPE_BF16 && dtype != WGINFER_DTYPE_F16) {
+        return false;
+    }
+    if (!max_idx_out || !x || !weight || !workspace || vocab == 0 || K < 256 || (K % 256) != 0) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(x) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(weight) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(workspace) & 0xF) != 0 ||
+        (reinterpret_cast<uintptr_t>(max_idx_out) & 0x7) != 0) {
+        return false;
+    }
+
+    constexpr int kBlock = 256;
+    constexpr int kThreadsPerRow = 16;
+    constexpr int kRowsPerGroup = 2;
+    constexpr int kGroups = kBlock / kThreadsPerRow;
+    const size_t total_blocks = CEIL(vocab, static_cast<size_t>(kGroups * kRowsPerGroup));
+    const int grid = static_cast<int>(std::min<size_t>(total_blocks, kDecodeGemvArgmaxMaxBlocks));
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (dtype == WGINFER_DTYPE_F16) {
+        decode_gemv_argmax_1stage_kernel<half, kBlock, kThreadsPerRow, kRowsPerGroup, 4><<<grid, kBlock, 0, cuda_stream>>>(
+            max_idx_out, reinterpret_cast<const half *>(x), reinterpret_cast<const half *>(weight),
+            workspace, vocab, K);
+    } else {
+        decode_gemv_argmax_1stage_kernel<__nv_bfloat16, kBlock, kThreadsPerRow, kRowsPerGroup, 4><<<grid, kBlock, 0, cuda_stream>>>(
+            max_idx_out, reinterpret_cast<const __nv_bfloat16 *>(x), reinterpret_cast<const __nv_bfloat16 *>(weight),
+            workspace, vocab, K);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

@@ -190,4 +190,16 @@ bool try_decode_gemv(
     size_t K,
     wginferStream_t stream = nullptr);
 
+size_t decode_gemv_argmax_workspace_bytes();
+
+bool try_decode_gemv_argmax(
+    int64_t *max_idx_out,
+    const std::byte *x,
+    const std::byte *weight,
+    std::byte *workspace,
+    wginferDataType_t dtype,
+    size_t vocab,
+    size_t K,
+    wginferStream_t stream = nullptr);
+
 } // namespace wginfer::models::qwen3_5::nvidia

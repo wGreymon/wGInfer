@@ -807,6 +807,9 @@ private:
                                       WGINFER_DTYPE_BYTE, WGINFER_DEVICE_NVIDIA, _device_id);
         _d_gemv_norm_ws = Tensor::create({16}, WGINFER_DTYPE_BYTE, WGINFER_DEVICE_NVIDIA, _device_id);
         CUDA_CHECK(cudaMemsetAsync(_d_gemv_norm_ws->data(), 0, 16, _stream));
+        _d_lm_argmax_ws = Tensor::create({std::max<size_t>(16, nvidia::decode_gemv_argmax_workspace_bytes())},
+                                         WGINFER_DTYPE_BYTE, WGINFER_DEVICE_NVIDIA, _device_id);
+        CUDA_CHECK(cudaMemsetAsync(_d_lm_argmax_ws->data(), 0, 16, _stream));
         ensure_mode_buffers(meta, has_linear, has_full);
         _buffers_ready = true;
     }
@@ -1091,10 +1094,20 @@ private:
         }
 
         const tensor_t &out_embed = weights.out_embed ? weights.out_embed : weights.in_embed;
-        ops::linear(_d_logits, _d_x_norm, out_embed, nullptr, stream);
         int64_t *max_idx_out = _use_mapped_host ? _h_token_dev : reinterpret_cast<int64_t *>(_d_max_idx->data());
-        ops::nvidia::argmax(max_idx_out, _d_max_val->data(),
-                            _d_logits->data(), meta.dtype, meta.voc, stream, _d_argmax_ws->data());
+        if (!nvidia::try_decode_gemv_argmax(
+                max_idx_out,
+                _d_x_norm->data(),
+                out_embed->data(),
+                _d_lm_argmax_ws->data(),
+                meta.dtype,
+                meta.voc,
+                meta.hs,
+                stream)) {
+            ops::linear(_d_logits, _d_x_norm, out_embed, nullptr, stream);
+            ops::nvidia::argmax(max_idx_out, _d_max_val->data(),
+                                _d_logits->data(), meta.dtype, meta.voc, stream, _d_argmax_ws->data());
+        }
     }
 
     void reset_graph() {
@@ -1152,6 +1165,7 @@ private:
         _d_max_val.reset();
         _d_argmax_ws.reset();
         _d_gemv_norm_ws.reset();
+        _d_lm_argmax_ws.reset();
 
         _d_full_qkv.reset();
         _d_full_q.reset();
@@ -1212,6 +1226,7 @@ private:
     tensor_t _d_max_val;
     tensor_t _d_argmax_ws;
     tensor_t _d_gemv_norm_ws;
+    tensor_t _d_lm_argmax_ws;
 
     tensor_t _d_full_qkv;
     tensor_t _d_full_q;
