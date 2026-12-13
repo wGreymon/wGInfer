@@ -1,0 +1,1085 @@
+#include "qwen3_5_ops_nvidia.cuh"
+
+#include "../../../utils.hpp"
+#include "../../../utils/cuda_reduce.cuh"
+#include "../../../utils/gpu_utils.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace {
+
+template <typename T>
+__global__ void causal_conv1d_init_state_kernel(
+    T *__restrict__ conv_state,
+    const T *__restrict__ qkv_in,
+    size_t seqlen,
+    size_t channels,
+    size_t state_rows,
+    size_t keep,
+    size_t zero_rows,
+    size_t row_stride) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = state_rows * channels;
+    if (idx >= total) {
+        return;
+    }
+    const size_t r = idx / channels;
+    const size_t c = idx % channels;
+    if (r < zero_rows) {
+        conv_state[idx] = from_float<T>(0.0f);
+    } else {
+        const size_t src_seq = (seqlen - keep) + (r - zero_rows);
+        conv_state[idx] = qkv_in[src_seq * row_stride + c];
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ T conv_step_channel(
+    T *__restrict__ conv_state,
+    const T *__restrict__ qkv_cur,
+    const T *__restrict__ weight,
+    size_t channels,
+    size_t kernel_size,
+    size_t c) {
+    const T cur_raw = qkv_cur[c];
+    const float cur = to_float(cur_raw);
+    const T *w_row = weight + c * kernel_size;
+
+    if (kernel_size == 4) {
+        const T s0_raw = conv_state[c];
+        const T s1_raw = conv_state[channels + c];
+        const T s2_raw = conv_state[2 * channels + c];
+        const float acc = to_float(s0_raw) * to_float(w_row[0]) +
+                          to_float(s1_raw) * to_float(w_row[1]) +
+                          to_float(s2_raw) * to_float(w_row[2]) +
+                          cur * to_float(w_row[3]);
+        conv_state[c] = s1_raw;
+        conv_state[channels + c] = s2_raw;
+        conv_state[2 * channels + c] = cur_raw;
+        return from_float<T>(acc / (1.0f + expf(-acc)));
+    }
+
+    const size_t state_rows = kernel_size - 1;
+    float acc = 0.0f;
+    for (size_t k = 0; k < state_rows; ++k) {
+        acc += to_float(conv_state[k * channels + c]) * to_float(w_row[k]);
+    }
+    acc += cur * to_float(w_row[state_rows]);
+    for (size_t k = 0; k + 1 < state_rows; ++k) {
+        conv_state[k * channels + c] = conv_state[(k + 1) * channels + c];
+    }
+    if (state_rows > 0) {
+        conv_state[(state_rows - 1) * channels + c] = cur_raw;
+    }
+    return from_float<T>(acc / (1.0f + expf(-acc)));
+}
+
+template <typename T>
+void launch_init_state(
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    size_t seqlen,
+    size_t channels,
+    size_t kernel_size,
+    size_t row_stride,
+    cudaStream_t stream) {
+    const size_t state_rows = kernel_size - 1;
+    const size_t keep = seqlen < state_rows ? seqlen : state_rows;
+    const size_t zero_rows = state_rows - keep;
+    const size_t total = state_rows * channels;
+    const size_t in_stride = (row_stride > 0) ? row_stride : channels;
+    constexpr int kBlock = 256;
+    const int grid = static_cast<int>(CEIL(total, static_cast<size_t>(kBlock)));
+    causal_conv1d_init_state_kernel<T><<<grid, kBlock, 0, stream>>>(
+        reinterpret_cast<T *>(conv_state),
+        reinterpret_cast<const T *>(qkv_in),
+        seqlen,
+        channels,
+        state_rows,
+        keep,
+        zero_rows,
+        in_stride);
+}
+
+template <typename T>
+__global__ void linear_attn_decode_prep_kernel(
+    T *__restrict__ out_q,
+    T *__restrict__ out_k,
+    T *__restrict__ out_v,
+    float *__restrict__ out_g,
+    float *__restrict__ out_beta,
+    T *__restrict__ conv_state,
+    const T *__restrict__ qkv_cur,
+    const T *__restrict__ a_cur,
+    const T *__restrict__ b_cur,
+    const T *__restrict__ conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    float eps,
+    float q_scale) {
+    const size_t bid = static_cast<size_t>(blockIdx.x);
+    const size_t key_total_dim = key_heads * key_dim;
+    const size_t qkv_dim = 2 * key_total_dim + value_heads * value_dim;
+
+    if (bid < key_heads) {
+        extern __shared__ float qk_smem[];
+        const size_t repeat_factor = value_heads / key_heads;
+        const size_t q_base = bid * key_dim;
+        const size_t k_base = key_total_dim + bid * key_dim;
+        float q_sum_sq = 0.0f;
+        float k_sum_sq = 0.0f;
+        for (size_t d = static_cast<size_t>(threadIdx.x); d < key_dim; d += static_cast<size_t>(blockDim.x)) {
+            const float qv = to_float(conv_step_channel<T>(conv_state, qkv_cur, conv_w, qkv_dim, kernel_size, q_base + d));
+            const float kv = to_float(conv_step_channel<T>(conv_state, qkv_cur, conv_w, qkv_dim, kernel_size, k_base + d));
+            qk_smem[d] = qv;
+            qk_smem[key_dim + d] = kv;
+            q_sum_sq += qv * qv;
+            k_sum_sq += kv * kv;
+        }
+        q_sum_sq = wginfer::cuda::block_reduce_sum<256>(q_sum_sq);
+        k_sum_sq = wginfer::cuda::block_reduce_sum<256>(k_sum_sq);
+        const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + eps);
+        const float k_inv_norm = rsqrtf(k_sum_sq + eps);
+        for (size_t d = static_cast<size_t>(threadIdx.x); d < key_dim; d += static_cast<size_t>(blockDim.x)) {
+            const T q_val = from_float<T>(qk_smem[d] * q_inv_norm);
+            const T k_val = from_float<T>(qk_smem[key_dim + d] * k_inv_norm);
+            for (size_t rep = 0; rep < repeat_factor; ++rep) {
+                const size_t vh = bid * repeat_factor + rep;
+                const size_t dst = vh * key_dim + d;
+                out_q[dst] = q_val;
+                out_k[dst] = k_val;
+            }
+        }
+        return;
+    }
+
+    if (bid < key_heads + value_heads) {
+        const size_t vh = bid - key_heads;
+        const size_t v_base = 2 * key_total_dim + vh * value_dim;
+        const size_t dst_base = vh * value_dim;
+        for (size_t d = static_cast<size_t>(threadIdx.x); d < value_dim; d += static_cast<size_t>(blockDim.x)) {
+            out_v[dst_base + d] = conv_step_channel<T>(
+                conv_state, qkv_cur, conv_w, qkv_dim, kernel_size, v_base + d);
+        }
+        return;
+    }
+
+    if (bid == key_heads + value_heads) {
+        for (size_t h = static_cast<size_t>(threadIdx.x); h < value_heads; h += static_cast<size_t>(blockDim.x)) {
+            const float a_val = to_float(a_cur[h]);
+            const float b_val = to_float(b_cur[h]);
+            const float a_log_val = wginfer::cuda::read_scalar_as_float(a_log, a_log_dtype, h);
+            const float dt_val = wginfer::cuda::read_scalar_as_float(dt_bias, dt_bias_dtype, h);
+            out_g[h] = -expf(a_log_val) * wginfer::cuda::softplus_stable(a_val + dt_val);
+            out_beta[h] = 1.0f / (1.0f + expf(-b_val));
+        }
+    }
+}
+
+template <typename T>
+void launch_linear_attn_decode_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_cur,
+    const std::byte *a_cur,
+    const std::byte *b_cur,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    float eps,
+    float q_scale,
+    cudaStream_t stream) {
+    constexpr int kBlock = 256;
+    const int grid = static_cast<int>(key_heads + value_heads + 1);
+    const size_t smem_bytes = 2 * key_dim * sizeof(float);
+    linear_attn_decode_prep_kernel<T><<<grid, kBlock, smem_bytes, stream>>>(
+        reinterpret_cast<T *>(out_q),
+        reinterpret_cast<T *>(out_k),
+        reinterpret_cast<T *>(out_v),
+        reinterpret_cast<float *>(out_g),
+        reinterpret_cast<float *>(out_beta),
+        reinterpret_cast<T *>(conv_state),
+        reinterpret_cast<const T *>(qkv_cur),
+        reinterpret_cast<const T *>(a_cur),
+        reinterpret_cast<const T *>(b_cur),
+        reinterpret_cast<const T *>(conv_w),
+        a_log,
+        dt_bias,
+        a_log_dtype,
+        dt_bias_dtype,
+        key_heads,
+        value_heads,
+        key_dim,
+        value_dim,
+        kernel_size,
+        eps,
+        q_scale);
+}
+
+template <typename T>
+__device__ __forceinline__ float conv_step_k4_fast(
+    T *__restrict__ conv_state,
+    const T *__restrict__ qkv_cur,
+    const T *__restrict__ conv_w,
+    size_t qkv_dim,
+    size_t c) {
+    const uint2 w_pack = *reinterpret_cast<const uint2 *>(conv_w + c * 4);
+    const T *w = reinterpret_cast<const T *>(&w_pack);
+    const T s0_raw = conv_state[c];
+    const T s1_raw = conv_state[qkv_dim + c];
+    const T s2_raw = conv_state[2 * qkv_dim + c];
+    const T cur_raw = qkv_cur[c];
+    conv_state[c] = s1_raw;
+    conv_state[qkv_dim + c] = s2_raw;
+    conv_state[2 * qkv_dim + c] = cur_raw;
+    const float acc = to_float(s0_raw) * to_float(w[0]) +
+                      to_float(s1_raw) * to_float(w[1]) +
+                      to_float(s2_raw) * to_float(w[2]) +
+                      to_float(cur_raw) * to_float(w[3]);
+    return to_float(from_float<T>(acc / (1.0f + expf(-acc))));
+}
+
+// Fused decode pipeline per value head for kdim == 128, vdim == 128, kernel_size == 4:
+// conv1d + SiLU + Q/K L2 norm + g/beta prep + float4 recurrent state update + gated RMSNorm.
+template <typename T>
+__global__ void linear_attn_decode_fused_k128_v128_kernel(
+    T *__restrict__ out_gated,
+    T *__restrict__ conv_state,
+    float *__restrict__ recurrent_state,
+    const T *__restrict__ qkv_cur,
+    const T *__restrict__ z_cur,
+    const T *__restrict__ a_cur,
+    const T *__restrict__ b_cur,
+    const T *__restrict__ conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    const T *__restrict__ norm_w,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t value_heads,
+    float qk_eps,
+    float q_scale,
+    float norm_eps) {
+    constexpr int kDim = 128;
+    constexpr int kWarps = 16;
+    const size_t h = static_cast<size_t>(blockIdx.x);
+    if (h >= value_heads) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t key_total_dim = value_heads * kDim;
+    const size_t qkv_dim = 3 * key_total_dim;
+
+    __shared__ float q_smem[kDim];
+    __shared__ float k_smem[kDim];
+    __shared__ float v_smem[kDim];
+    __shared__ float qk_warp_sq[8];
+    __shared__ float scalar_smem[2];
+    __shared__ float red_buf[4][kWarps][32];
+    __shared__ float delta_smem[4][32];
+
+    if (tid < 128) {
+        const float qv = conv_step_k4_fast<T>(conv_state, qkv_cur, conv_w, qkv_dim, h * kDim + static_cast<size_t>(tid));
+        q_smem[tid] = qv;
+        const float sq = wginfer::cuda::warp_reduce_sum(qv * qv);
+        if (lane == 0) {
+            qk_warp_sq[warp] = sq;
+        }
+    } else if (tid < 256) {
+        const int d = tid - 128;
+        const float kv = conv_step_k4_fast<T>(
+            conv_state, qkv_cur, conv_w, qkv_dim, key_total_dim + h * kDim + static_cast<size_t>(d));
+        k_smem[d] = kv;
+        const float sq = wginfer::cuda::warp_reduce_sum(kv * kv);
+        if (lane == 0) {
+            qk_warp_sq[warp] = sq;
+        }
+    } else if (tid < 384) {
+        const int d = tid - 256;
+        v_smem[d] = conv_step_k4_fast<T>(
+            conv_state, qkv_cur, conv_w, qkv_dim, 2 * key_total_dim + h * kDim + static_cast<size_t>(d));
+    } else if (tid == 384) {
+        const float a_val = to_float(a_cur[h]);
+        const float b_val = to_float(b_cur[h]);
+        const float a_log_val = wginfer::cuda::read_scalar_as_float(a_log, a_log_dtype, h);
+        const float dt_val = wginfer::cuda::read_scalar_as_float(dt_bias, dt_bias_dtype, h);
+        const float g_val = -expf(a_log_val) * wginfer::cuda::softplus_stable(a_val + dt_val);
+        scalar_smem[0] = expf(g_val);
+        scalar_smem[1] = 1.0f / (1.0f + expf(-b_val));
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const float q_sum_sq = qk_warp_sq[0] + qk_warp_sq[1] + qk_warp_sq[2] + qk_warp_sq[3];
+        const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + qk_eps);
+        q_smem[tid] = to_float(from_float<T>(q_smem[tid] * q_inv_norm));
+    } else if (tid < 256) {
+        const int d = tid - 128;
+        const float k_sum_sq = qk_warp_sq[4] + qk_warp_sq[5] + qk_warp_sq[6] + qk_warp_sq[7];
+        const float k_inv_norm = rsqrtf(k_sum_sq + qk_eps);
+        k_smem[d] = to_float(from_float<T>(k_smem[d] * k_inv_norm));
+    }
+    __syncthreads();
+
+    const float g_scale = scalar_smem[0];
+    const float beta_scale = scalar_smem[1];
+    float4 *state_f4 = reinterpret_cast<float4 *>(recurrent_state + h * kDim * kDim);
+
+    float4 s[8];
+    float kv0 = 0.0f;
+    float kv1 = 0.0f;
+    float kv2 = 0.0f;
+    float kv3 = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int ki = warp * 8 + r;
+        const float k_val = k_smem[ki];
+        float4 st = state_f4[ki * 32 + lane];
+        st.x *= g_scale;
+        st.y *= g_scale;
+        st.z *= g_scale;
+        st.w *= g_scale;
+        s[r] = st;
+        kv0 = fmaf(st.x, k_val, kv0);
+        kv1 = fmaf(st.y, k_val, kv1);
+        kv2 = fmaf(st.z, k_val, kv2);
+        kv3 = fmaf(st.w, k_val, kv3);
+    }
+    red_buf[0][warp][lane] = kv0;
+    red_buf[1][warp][lane] = kv1;
+    red_buf[2][warp][lane] = kv2;
+    red_buf[3][warp][lane] = kv3;
+    __syncthreads();
+
+    if (warp < 4) {
+        float total_kv = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            total_kv += red_buf[warp][w][lane];
+        }
+        const float v_val = v_smem[lane * 4 + warp];
+        delta_smem[warp][lane] = (v_val - total_kv) * beta_scale;
+    }
+    __syncthreads();
+
+    const float d0 = delta_smem[0][lane];
+    const float d1 = delta_smem[1][lane];
+    const float d2 = delta_smem[2][lane];
+    const float d3 = delta_smem[3][lane];
+    float o0 = 0.0f;
+    float o1 = 0.0f;
+    float o2 = 0.0f;
+    float o3 = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int ki = warp * 8 + r;
+        const float k_val = k_smem[ki];
+        const float q_val = q_smem[ki];
+        float4 st = s[r];
+        st.x = fmaf(k_val, d0, st.x);
+        st.y = fmaf(k_val, d1, st.y);
+        st.z = fmaf(k_val, d2, st.z);
+        st.w = fmaf(k_val, d3, st.w);
+        state_f4[ki * 32 + lane] = st;
+        o0 = fmaf(st.x, q_val, o0);
+        o1 = fmaf(st.y, q_val, o1);
+        o2 = fmaf(st.z, q_val, o2);
+        o3 = fmaf(st.w, q_val, o3);
+    }
+    red_buf[0][warp][lane] = o0;
+    red_buf[1][warp][lane] = o1;
+    red_buf[2][warp][lane] = o2;
+    red_buf[3][warp][lane] = o3;
+    __syncthreads();
+
+    if (warp == 0) {
+        float vals[4];
+        float sum_sq = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float total_o = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                total_o += red_buf[c][w][lane];
+            }
+            const float x = to_float(from_float<T>(total_o));
+            vals[c] = x;
+            sum_sq += x * x;
+        }
+        sum_sq = wginfer::cuda::warp_reduce_sum(sum_sq);
+        const float scale_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + norm_eps);
+        const uint2 g_vec = reinterpret_cast<const uint2 *>(z_cur + h * kDim)[lane];
+        const uint2 w_vec = reinterpret_cast<const uint2 *>(norm_w)[lane];
+        const T *g_elems = reinterpret_cast<const T *>(&g_vec);
+        const T *w_elems = reinterpret_cast<const T *>(&w_vec);
+        uint2 out_vec;
+        T *out_elems = reinterpret_cast<T *>(&out_vec);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float gf = to_float(g_elems[c]);
+            const float wf = to_float(w_elems[c]);
+            const float silu = gf / (1.0f + expf(-gf));
+            out_elems[c] = from_float<T>(vals[c] * scale_rms * wf * silu);
+        }
+        reinterpret_cast<uint2 *>(out_gated + h * kDim)[lane] = out_vec;
+    }
+}
+
+template <typename T>
+void launch_linear_attn_decode_fused_k128(
+    std::byte *out_gated,
+    std::byte *conv_state,
+    std::byte *recurrent_state,
+    const std::byte *qkv_cur,
+    const std::byte *z_cur,
+    const std::byte *a_cur,
+    const std::byte *b_cur,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    const std::byte *norm_w,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t value_heads,
+    float qk_eps,
+    float q_scale,
+    float norm_eps,
+    cudaStream_t stream) {
+    linear_attn_decode_fused_k128_v128_kernel<T><<<dim3(static_cast<unsigned int>(value_heads)), 512, 0, stream>>>(
+        reinterpret_cast<T *>(out_gated),
+        reinterpret_cast<T *>(conv_state),
+        reinterpret_cast<float *>(recurrent_state),
+        reinterpret_cast<const T *>(qkv_cur),
+        reinterpret_cast<const T *>(z_cur),
+        reinterpret_cast<const T *>(a_cur),
+        reinterpret_cast<const T *>(b_cur),
+        reinterpret_cast<const T *>(conv_w),
+        a_log,
+        dt_bias,
+        reinterpret_cast<const T *>(norm_w),
+        a_log_dtype,
+        dt_bias_dtype,
+        value_heads,
+        qk_eps,
+        q_scale,
+        norm_eps);
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_qk_k4_d128_kernel(
+    T *__restrict__ out_q,
+    T *__restrict__ out_k,
+    const T *__restrict__ qkv_in,
+    const T *__restrict__ conv_w,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t row_stride,
+    float eps,
+    float q_scale) {
+    constexpr size_t kKeyDim = 128;
+    constexpr size_t kTileTokens = 16;
+    const size_t t_base = static_cast<size_t>(blockIdx.x) * kTileTokens;
+    const size_t kh = static_cast<size_t>(blockIdx.y);
+    if (t_base >= seqlen || kh >= key_heads) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t d = static_cast<size_t>(tid);
+    const size_t key_total_dim = key_heads * kKeyDim;
+    const size_t repeat_factor = value_heads / key_heads;
+    const size_t q_col = kh * kKeyDim + d;
+    const size_t k_col = key_total_dim + q_col;
+
+    const float wq0 = to_float(conv_w[q_col * 4 + 0]);
+    const float wq1 = to_float(conv_w[q_col * 4 + 1]);
+    const float wq2 = to_float(conv_w[q_col * 4 + 2]);
+    const float wq3 = to_float(conv_w[q_col * 4 + 3]);
+
+    const float wk0 = to_float(conv_w[k_col * 4 + 0]);
+    const float wk1 = to_float(conv_w[k_col * 4 + 1]);
+    const float wk2 = to_float(conv_w[k_col * 4 + 2]);
+    const float wk3 = to_float(conv_w[k_col * 4 + 3]);
+
+    auto load_elem = [&](ptrdiff_t t_idx, size_t col) -> float {
+        return (t_idx >= 0 && static_cast<size_t>(t_idx) < seqlen)
+            ? to_float(qkv_in[static_cast<size_t>(t_idx) * row_stride + col])
+            : 0.0f;
+    };
+
+    const ptrdiff_t t_start = static_cast<ptrdiff_t>(t_base);
+    float q0 = load_elem(t_start - 3, q_col);
+    float q1 = load_elem(t_start - 2, q_col);
+    float q2 = load_elem(t_start - 1, q_col);
+
+    float k0 = load_elem(t_start - 3, k_col);
+    float k1 = load_elem(t_start - 2, k_col);
+    float k2 = load_elem(t_start - 1, k_col);
+
+    __shared__ float s_q_red[4][4];
+    __shared__ float s_k_red[4][4];
+
+    for (size_t g = 0; g < 4; ++g) {
+        float qv_reg[4];
+        float kv_reg[4];
+
+#pragma unroll
+        for (size_t m = 0; m < 4; ++m) {
+            const size_t t = t_base + g * 4 + m;
+            float q_sq = 0.0f;
+            float k_sq = 0.0f;
+            float qv = 0.0f;
+            float kv = 0.0f;
+            if (t < seqlen) {
+                const float q3 = to_float(qkv_in[t * row_stride + q_col]);
+                const float k3 = to_float(qkv_in[t * row_stride + k_col]);
+                const float q_acc = q0 * wq0 + q1 * wq1 + q2 * wq2 + q3 * wq3;
+                const float k_acc = k0 * wk0 + k1 * wk1 + k2 * wk2 + k3 * wk3;
+                q0 = q1;
+                q1 = q2;
+                q2 = q3;
+                k0 = k1;
+                k1 = k2;
+                k2 = k3;
+                qv = to_float(from_float<T>(q_acc / (1.0f + expf(-q_acc))));
+                kv = to_float(from_float<T>(k_acc / (1.0f + expf(-k_acc))));
+                q_sq = qv * qv;
+                k_sq = kv * kv;
+            }
+            qv_reg[m] = qv;
+            kv_reg[m] = kv;
+
+            q_sq = wginfer::cuda::warp_reduce_sum(q_sq);
+            k_sq = wginfer::cuda::warp_reduce_sum(k_sq);
+            if (lane == 0) {
+                s_q_red[m][warp] = q_sq;
+                s_k_red[m][warp] = k_sq;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (size_t m = 0; m < 4; ++m) {
+            const size_t t = t_base + g * 4 + m;
+            if (t < seqlen) {
+                const float q_sum_sq = s_q_red[m][0] + s_q_red[m][1] + s_q_red[m][2] + s_q_red[m][3];
+                const float k_sum_sq = s_k_red[m][0] + s_k_red[m][1] + s_k_red[m][2] + s_k_red[m][3];
+                const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + eps);
+                const float k_inv_norm = rsqrtf(k_sum_sq + eps);
+                const T q_val = from_float<T>(qv_reg[m] * q_inv_norm);
+                const T k_val = from_float<T>(kv_reg[m] * k_inv_norm);
+                for (size_t rep = 0; rep < repeat_factor; ++rep) {
+                    const size_t vh = kh * repeat_factor + rep;
+                    const size_t dst = (t * value_heads + vh) * kKeyDim + d;
+                    out_q[dst] = q_val;
+                    out_k[dst] = k_val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_qk_general_kernel(
+    T *__restrict__ out_q,
+    T *__restrict__ out_k,
+    const T *__restrict__ qkv_in,
+    const T *__restrict__ conv_w,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t kernel_size,
+    size_t row_stride,
+    float eps,
+    float q_scale) {
+    const size_t t = static_cast<size_t>(blockIdx.x);
+    const size_t kh = static_cast<size_t>(blockIdx.y);
+    if (t >= seqlen || kh >= key_heads) {
+        return;
+    }
+
+    extern __shared__ float qk_smem[];
+    const size_t key_total_dim = key_heads * key_dim;
+    const size_t repeat_factor = value_heads / key_heads;
+    const size_t q_base = kh * key_dim;
+    const size_t k_base = key_total_dim + q_base;
+    const size_t state_rows = kernel_size - 1;
+
+    float q_sum_sq = 0.0f;
+    float k_sum_sq = 0.0f;
+    for (size_t d = static_cast<size_t>(threadIdx.x); d < key_dim; d += static_cast<size_t>(blockDim.x)) {
+        const size_t qc = q_base + d;
+        const size_t kc = k_base + d;
+        const T *wq = conv_w + qc * kernel_size;
+        const T *wk = conv_w + kc * kernel_size;
+        float q_acc = 0.0f;
+        float k_acc = 0.0f;
+        for (size_t k = 0; k < kernel_size; ++k) {
+            const ptrdiff_t src_t = static_cast<ptrdiff_t>(t) - static_cast<ptrdiff_t>(state_rows - k);
+            if (src_t >= 0) {
+                const size_t row_off = static_cast<size_t>(src_t) * row_stride;
+                q_acc += to_float(qkv_in[row_off + qc]) * to_float(wq[k]);
+                k_acc += to_float(qkv_in[row_off + kc]) * to_float(wk[k]);
+            }
+        }
+        const float qv = to_float(from_float<T>(q_acc / (1.0f + expf(-q_acc))));
+        const float kv = to_float(from_float<T>(k_acc / (1.0f + expf(-k_acc))));
+        qk_smem[d] = qv;
+        qk_smem[key_dim + d] = kv;
+        q_sum_sq += qv * qv;
+        k_sum_sq += kv * kv;
+    }
+
+    q_sum_sq = wginfer::cuda::block_reduce_sum<256>(q_sum_sq);
+    k_sum_sq = wginfer::cuda::block_reduce_sum<256>(k_sum_sq);
+    const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + eps);
+    const float k_inv_norm = rsqrtf(k_sum_sq + eps);
+
+    for (size_t d = static_cast<size_t>(threadIdx.x); d < key_dim; d += static_cast<size_t>(blockDim.x)) {
+        const T q_val = from_float<T>(qk_smem[d] * q_inv_norm);
+        const T k_val = from_float<T>(qk_smem[key_dim + d] * k_inv_norm);
+        for (size_t rep = 0; rep < repeat_factor; ++rep) {
+            const size_t vh = kh * repeat_factor + rep;
+            const size_t dst = (t * value_heads + vh) * key_dim + d;
+            out_q[dst] = q_val;
+            out_k[dst] = k_val;
+        }
+    }
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_v_kernel(
+    T *__restrict__ out_v,
+    const T *__restrict__ qkv_in,
+    const T *__restrict__ conv_w,
+    size_t seqlen,
+    size_t key_total_dim,
+    size_t value_total_dim,
+    size_t kernel_size,
+    size_t row_stride) {
+    constexpr size_t kTileTokens = 16;
+    const size_t t_base = static_cast<size_t>(blockIdx.x) * kTileTokens;
+    const size_t vc = static_cast<size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (t_base >= seqlen || vc >= value_total_dim) {
+        return;
+    }
+
+    const size_t v_in_col = 2 * key_total_dim + vc;
+    const T *wv = conv_w + v_in_col * kernel_size;
+
+    if (kernel_size == 4) {
+        const float w0 = to_float(wv[0]);
+        const float w1 = to_float(wv[1]);
+        const float w2 = to_float(wv[2]);
+        const float w3 = to_float(wv[3]);
+
+        auto load_v = [&](ptrdiff_t t_idx) -> float {
+            return (t_idx >= 0 && static_cast<size_t>(t_idx) < seqlen)
+                ? to_float(qkv_in[static_cast<size_t>(t_idx) * row_stride + v_in_col])
+                : 0.0f;
+        };
+
+        const ptrdiff_t t_start = static_cast<ptrdiff_t>(t_base);
+        float v0 = load_v(t_start - 3);
+        float v1 = load_v(t_start - 2);
+        float v2 = load_v(t_start - 1);
+
+        const size_t t_end = min(t_base + kTileTokens, seqlen);
+        for (size_t t = t_base; t < t_end; ++t) {
+            const float v3 = to_float(qkv_in[t * row_stride + v_in_col]);
+            const float acc = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3;
+            v0 = v1;
+            v1 = v2;
+            v2 = v3;
+            out_v[t * value_total_dim + vc] = from_float<T>(acc / (1.0f + expf(-acc)));
+        }
+        return;
+    }
+
+    const size_t state_rows = kernel_size - 1;
+    const size_t t_end = min(t_base + kTileTokens, seqlen);
+    for (size_t t = t_base; t < t_end; ++t) {
+        float acc = 0.0f;
+        for (size_t k = 0; k < kernel_size; ++k) {
+            const ptrdiff_t src_t = static_cast<ptrdiff_t>(t) - static_cast<ptrdiff_t>(state_rows - k);
+            if (src_t >= 0) {
+                acc += to_float(qkv_in[static_cast<size_t>(src_t) * row_stride + v_in_col]) * to_float(wv[k]);
+            }
+        }
+        out_v[t * value_total_dim + vc] = from_float<T>(acc / (1.0f + expf(-acc)));
+    }
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_gates_kernel(
+    float *__restrict__ out_g,
+    float *__restrict__ out_beta,
+    const T *__restrict__ a_in,
+    const T *__restrict__ b_in,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t value_heads,
+    size_t a_stride,
+    size_t b_stride) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = seqlen * value_heads;
+    if (idx >= total) {
+        return;
+    }
+    const size_t t = idx / value_heads;
+    const size_t vh = idx % value_heads;
+    const float a_val = to_float(a_in[t * a_stride + vh]);
+    const float b_val = to_float(b_in[t * b_stride + vh]);
+    const float a_log_val = wginfer::cuda::read_scalar_as_float(a_log, a_log_dtype, vh);
+    const float dt_val = wginfer::cuda::read_scalar_as_float(dt_bias, dt_bias_dtype, vh);
+    out_g[idx] = -expf(a_log_val) * wginfer::cuda::softplus_stable(a_val + dt_val);
+    out_beta[idx] = 1.0f / (1.0f + expf(-b_val));
+}
+
+template <typename T>
+void launch_linear_attn_prefill_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    const std::byte *a_in,
+    const std::byte *b_in,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    size_t row_stride,
+    float eps,
+    float q_scale,
+    cudaStream_t stream) {
+    const size_t key_total_dim = key_heads * key_dim;
+    const size_t value_total_dim = value_heads * value_dim;
+    const size_t qkv_dim = 2 * key_total_dim + value_total_dim;
+    const size_t qkv_stride = (row_stride > 0) ? row_stride : qkv_dim;
+    const size_t a_stride = (row_stride > 0) ? row_stride : value_heads;
+    const size_t b_stride = (row_stride > 0) ? row_stride : value_heads;
+
+    if (kernel_size == 4 && key_dim == 128) {
+        const dim3 qk_grid(
+            static_cast<unsigned int>(CEIL(seqlen, static_cast<size_t>(16))),
+            static_cast<unsigned int>(key_heads));
+        linear_attn_prefill_qk_k4_d128_kernel<T><<<qk_grid, 128, 0, stream>>>(
+            reinterpret_cast<T *>(out_q),
+            reinterpret_cast<T *>(out_k),
+            reinterpret_cast<const T *>(qkv_in),
+            reinterpret_cast<const T *>(conv_w),
+            seqlen,
+            key_heads,
+            value_heads,
+            qkv_stride,
+            eps,
+            q_scale);
+    } else {
+        const dim3 qk_grid(
+            static_cast<unsigned int>(seqlen),
+            static_cast<unsigned int>(key_heads));
+        const size_t qk_smem_bytes = 2 * key_dim * sizeof(float);
+        linear_attn_prefill_qk_general_kernel<T><<<qk_grid, 256, qk_smem_bytes, stream>>>(
+            reinterpret_cast<T *>(out_q),
+            reinterpret_cast<T *>(out_k),
+            reinterpret_cast<const T *>(qkv_in),
+            reinterpret_cast<const T *>(conv_w),
+            seqlen,
+            key_heads,
+            value_heads,
+            key_dim,
+            kernel_size,
+            qkv_stride,
+            eps,
+            q_scale);
+    }
+
+    const dim3 v_grid(
+        static_cast<unsigned int>(CEIL(seqlen, static_cast<size_t>(16))),
+        static_cast<unsigned int>(CEIL(value_total_dim, static_cast<size_t>(128))));
+    linear_attn_prefill_v_kernel<T><<<v_grid, 128, 0, stream>>>(
+        reinterpret_cast<T *>(out_v),
+        reinterpret_cast<const T *>(qkv_in),
+        reinterpret_cast<const T *>(conv_w),
+        seqlen,
+        key_total_dim,
+        value_total_dim,
+        kernel_size,
+        qkv_stride);
+
+    if (conv_state != nullptr && kernel_size > 1) {
+        launch_init_state<T>(
+            conv_state,
+            qkv_in,
+            seqlen,
+            qkv_dim,
+            kernel_size,
+            qkv_stride,
+            stream);
+    }
+
+    const size_t gates_total = seqlen * value_heads;
+    const int gates_grid = static_cast<int>(CEIL(gates_total, static_cast<size_t>(256)));
+    linear_attn_prefill_gates_kernel<T><<<gates_grid, 256, 0, stream>>>(
+        reinterpret_cast<float *>(out_g),
+        reinterpret_cast<float *>(out_beta),
+        reinterpret_cast<const T *>(a_in),
+        reinterpret_cast<const T *>(b_in),
+        a_log,
+        dt_bias,
+        a_log_dtype,
+        dt_bias_dtype,
+        seqlen,
+        value_heads,
+        a_stride,
+        b_stride);
+}
+
+} // namespace
+
+namespace wginfer::models::qwen3_5::nvidia {
+
+void causal_conv1d_init_state(
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    wginferDataType_t dtype,
+    size_t seqlen,
+    size_t channels,
+    size_t kernel_size,
+    size_t row_stride,
+    wginferStream_t stream) {
+    if (kernel_size <= 1 || channels == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    switch (dtype) {
+    case WGINFER_DTYPE_F32:
+        launch_init_state<float>(conv_state, qkv_in, seqlen, channels, kernel_size, row_stride, cuda_stream);
+        break;
+    case WGINFER_DTYPE_F16:
+        launch_init_state<half>(conv_state, qkv_in, seqlen, channels, kernel_size, row_stride, cuda_stream);
+        break;
+    case WGINFER_DTYPE_BF16:
+        launch_init_state<__nv_bfloat16>(conv_state, qkv_in, seqlen, channels, kernel_size, row_stride, cuda_stream);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_attn_decode_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_cur,
+    const std::byte *a_cur,
+    const std::byte *b_cur,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    float eps,
+    float q_scale,
+    wginferStream_t stream) {
+    if (key_heads == 0 || value_heads == 0 || kernel_size == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    switch (dtype) {
+    case WGINFER_DTYPE_F32:
+        launch_linear_attn_decode_prep<float>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_cur, a_cur, b_cur,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            key_heads, value_heads, key_dim, value_dim, kernel_size, eps, q_scale, cuda_stream);
+        break;
+    case WGINFER_DTYPE_F16:
+        launch_linear_attn_decode_prep<half>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_cur, a_cur, b_cur,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            key_heads, value_heads, key_dim, value_dim, kernel_size, eps, q_scale, cuda_stream);
+        break;
+    case WGINFER_DTYPE_BF16:
+        launch_linear_attn_decode_prep<__nv_bfloat16>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_cur, a_cur, b_cur,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            key_heads, value_heads, key_dim, value_dim, kernel_size, eps, q_scale, cuda_stream);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_attn_prefill_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    const std::byte *a_in,
+    const std::byte *b_in,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    size_t row_stride,
+    float eps,
+    float q_scale,
+    wginferStream_t stream) {
+    if (seqlen == 0 || key_heads == 0 || value_heads == 0 || kernel_size == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    switch (dtype) {
+    case WGINFER_DTYPE_F32:
+        launch_linear_attn_prefill_prep<float>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_in, a_in, b_in,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            seqlen, key_heads, value_heads, key_dim, value_dim, kernel_size,
+            row_stride, eps, q_scale, cuda_stream);
+        break;
+    case WGINFER_DTYPE_F16:
+        launch_linear_attn_prefill_prep<half>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_in, a_in, b_in,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            seqlen, key_heads, value_heads, key_dim, value_dim, kernel_size,
+            row_stride, eps, q_scale, cuda_stream);
+        break;
+    case WGINFER_DTYPE_BF16:
+        launch_linear_attn_prefill_prep<__nv_bfloat16>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_in, a_in, b_in,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            seqlen, key_heads, value_heads, key_dim, value_dim, kernel_size,
+            row_stride, eps, q_scale, cuda_stream);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool try_linear_attn_decode_fused(
+    std::byte *out_gated,
+    std::byte *conv_state,
+    std::byte *recurrent_state,
+    const std::byte *qkv_cur,
+    const std::byte *z_cur,
+    const std::byte *a_cur,
+    const std::byte *b_cur,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    const std::byte *norm_w,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    float qk_eps,
+    float q_scale,
+    float norm_eps,
+    wginferStream_t stream) {
+    if (dtype != WGINFER_DTYPE_BF16 && dtype != WGINFER_DTYPE_F16) {
+        return false;
+    }
+    if (key_heads == 0 || key_heads != value_heads || key_dim != 128 || value_dim != 128 || kernel_size != 4) {
+        return false;
+    }
+    if (!out_gated || !conv_state || !recurrent_state || !qkv_cur || !z_cur || !a_cur || !b_cur ||
+        !conv_w || !a_log || !dt_bias || !norm_w) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(recurrent_state) & 0xF) != 0) {
+        return false;
+    }
+    const uintptr_t u2_bits =
+        reinterpret_cast<uintptr_t>(out_gated) |
+        reinterpret_cast<uintptr_t>(z_cur) |
+        reinterpret_cast<uintptr_t>(norm_w) |
+        reinterpret_cast<uintptr_t>(conv_w);
+    if ((u2_bits & 0x7) != 0) {
+        return false;
+    }
+
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (dtype == WGINFER_DTYPE_F16) {
+        launch_linear_attn_decode_fused_k128<half>(
+            out_gated, conv_state, recurrent_state, qkv_cur, z_cur, a_cur, b_cur,
+            conv_w, a_log, dt_bias, norm_w, a_log_dtype, dt_bias_dtype,
+            value_heads, qk_eps, q_scale, norm_eps, cuda_stream);
+    } else {
+        launch_linear_attn_decode_fused_k128<__nv_bfloat16>(
+            out_gated, conv_state, recurrent_state, qkv_cur, z_cur, a_cur, b_cur,
+            conv_w, a_log, dt_bias, norm_w, a_log_dtype, dt_bias_dtype,
+            value_heads, qk_eps, q_scale, norm_eps, cuda_stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+} // namespace wginfer::models::qwen3_5::nvidia
