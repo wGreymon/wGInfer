@@ -15,7 +15,8 @@ __global__ void causal_conv1d_init_state_kernel(
     size_t channels,
     size_t state_rows,
     size_t keep,
-    size_t zero_rows) {
+    size_t zero_rows,
+    size_t row_stride) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t total = state_rows * channels;
     if (idx >= total) {
@@ -27,7 +28,7 @@ __global__ void causal_conv1d_init_state_kernel(
         conv_state[idx] = from_float<T>(0.0f);
     } else {
         const size_t src_seq = (seqlen - keep) + (r - zero_rows);
-        conv_state[idx] = qkv_in[src_seq * channels + c];
+        conv_state[idx] = qkv_in[src_seq * row_stride + c];
     }
 }
 
@@ -268,11 +269,13 @@ void launch_init_state(
     size_t seqlen,
     size_t channels,
     size_t kernel_size,
+    size_t row_stride,
     cudaStream_t stream) {
     const size_t state_rows = kernel_size - 1;
     const size_t keep = seqlen < state_rows ? seqlen : state_rows;
     const size_t zero_rows = state_rows - keep;
     const size_t total = state_rows * channels;
+    const size_t in_stride = (row_stride > 0) ? row_stride : channels;
     constexpr int kBlock = 256;
     const int grid = static_cast<int>(CEIL(total, static_cast<size_t>(kBlock)));
     causal_conv1d_init_state_kernel<T><<<grid, kBlock, 0, stream>>>(
@@ -282,7 +285,8 @@ void launch_init_state(
         channels,
         state_rows,
         keep,
-        zero_rows);
+        zero_rows,
+        in_stride);
 }
 
 template <typename T>
@@ -607,6 +611,397 @@ void launch_linear_attn_decode_prep(
         q_scale);
 }
 
+template <typename T>
+__global__ void linear_attn_prefill_qk_k4_d128_kernel(
+    T *__restrict__ out_q,
+    T *__restrict__ out_k,
+    const T *__restrict__ qkv_in,
+    const T *__restrict__ conv_w,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t row_stride,
+    float eps,
+    float q_scale) {
+    constexpr size_t kKeyDim = 128;
+    constexpr size_t kTileTokens = 16;
+    const size_t t_base = static_cast<size_t>(blockIdx.x) * kTileTokens;
+    const size_t kh = static_cast<size_t>(blockIdx.y);
+    if (t_base >= seqlen || kh >= key_heads) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t d = static_cast<size_t>(tid);
+    const size_t key_total_dim = key_heads * kKeyDim;
+    const size_t repeat_factor = value_heads / key_heads;
+    const size_t q_col = kh * kKeyDim + d;
+    const size_t k_col = key_total_dim + q_col;
+
+    const float wq0 = to_float(conv_w[q_col * 4 + 0]);
+    const float wq1 = to_float(conv_w[q_col * 4 + 1]);
+    const float wq2 = to_float(conv_w[q_col * 4 + 2]);
+    const float wq3 = to_float(conv_w[q_col * 4 + 3]);
+
+    const float wk0 = to_float(conv_w[k_col * 4 + 0]);
+    const float wk1 = to_float(conv_w[k_col * 4 + 1]);
+    const float wk2 = to_float(conv_w[k_col * 4 + 2]);
+    const float wk3 = to_float(conv_w[k_col * 4 + 3]);
+
+    auto load_elem = [&](ptrdiff_t t_idx, size_t col) -> float {
+        return (t_idx >= 0 && static_cast<size_t>(t_idx) < seqlen)
+            ? to_float(qkv_in[static_cast<size_t>(t_idx) * row_stride + col])
+            : 0.0f;
+    };
+
+    const ptrdiff_t t_start = static_cast<ptrdiff_t>(t_base);
+    float q0 = load_elem(t_start - 3, q_col);
+    float q1 = load_elem(t_start - 2, q_col);
+    float q2 = load_elem(t_start - 1, q_col);
+
+    float k0 = load_elem(t_start - 3, k_col);
+    float k1 = load_elem(t_start - 2, k_col);
+    float k2 = load_elem(t_start - 1, k_col);
+
+    __shared__ float s_q_red[4][4];
+    __shared__ float s_k_red[4][4];
+
+    for (size_t g = 0; g < 4; ++g) {
+        float qv_reg[4];
+        float kv_reg[4];
+
+#pragma unroll
+        for (size_t m = 0; m < 4; ++m) {
+            const size_t t = t_base + g * 4 + m;
+            float q_sq = 0.0f;
+            float k_sq = 0.0f;
+            float qv = 0.0f;
+            float kv = 0.0f;
+            if (t < seqlen) {
+                const float q3 = to_float(qkv_in[t * row_stride + q_col]);
+                const float k3 = to_float(qkv_in[t * row_stride + k_col]);
+                const float q_acc = q0 * wq0 + q1 * wq1 + q2 * wq2 + q3 * wq3;
+                const float k_acc = k0 * wk0 + k1 * wk1 + k2 * wk2 + k3 * wk3;
+                q0 = q1;
+                q1 = q2;
+                q2 = q3;
+                k0 = k1;
+                k1 = k2;
+                k2 = k3;
+                qv = to_float(from_float<T>(q_acc / (1.0f + expf(-q_acc))));
+                kv = to_float(from_float<T>(k_acc / (1.0f + expf(-k_acc))));
+                q_sq = qv * qv;
+                k_sq = kv * kv;
+            }
+            qv_reg[m] = qv;
+            kv_reg[m] = kv;
+
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                q_sq += __shfl_xor_sync(0xffffffff, q_sq, offset);
+                k_sq += __shfl_xor_sync(0xffffffff, k_sq, offset);
+            }
+            if (lane == 0) {
+                s_q_red[m][warp] = q_sq;
+                s_k_red[m][warp] = k_sq;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (size_t m = 0; m < 4; ++m) {
+            const size_t t = t_base + g * 4 + m;
+            if (t < seqlen) {
+                const float q_sum_sq = s_q_red[m][0] + s_q_red[m][1] + s_q_red[m][2] + s_q_red[m][3];
+                const float k_sum_sq = s_k_red[m][0] + s_k_red[m][1] + s_k_red[m][2] + s_k_red[m][3];
+                const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + eps);
+                const float k_inv_norm = rsqrtf(k_sum_sq + eps);
+                const T q_val = from_float<T>(qv_reg[m] * q_inv_norm);
+                const T k_val = from_float<T>(kv_reg[m] * k_inv_norm);
+                for (size_t rep = 0; rep < repeat_factor; ++rep) {
+                    const size_t vh = kh * repeat_factor + rep;
+                    const size_t dst = (t * value_heads + vh) * kKeyDim + d;
+                    out_q[dst] = q_val;
+                    out_k[dst] = k_val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_qk_general_kernel(
+    T *__restrict__ out_q,
+    T *__restrict__ out_k,
+    const T *__restrict__ qkv_in,
+    const T *__restrict__ conv_w,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t kernel_size,
+    size_t row_stride,
+    float eps,
+    float q_scale) {
+    const size_t t = static_cast<size_t>(blockIdx.x);
+    const size_t kh = static_cast<size_t>(blockIdx.y);
+    if (t >= seqlen || kh >= key_heads) {
+        return;
+    }
+
+    extern __shared__ float qk_smem[];
+    const size_t key_total_dim = key_heads * key_dim;
+    const size_t repeat_factor = value_heads / key_heads;
+    const size_t q_base = kh * key_dim;
+    const size_t k_base = key_total_dim + q_base;
+    const size_t state_rows = kernel_size - 1;
+
+    float q_sum_sq = 0.0f;
+    float k_sum_sq = 0.0f;
+    for (size_t d = static_cast<size_t>(threadIdx.x); d < key_dim; d += static_cast<size_t>(blockDim.x)) {
+        const size_t qc = q_base + d;
+        const size_t kc = k_base + d;
+        const T *wq = conv_w + qc * kernel_size;
+        const T *wk = conv_w + kc * kernel_size;
+        float q_acc = 0.0f;
+        float k_acc = 0.0f;
+        for (size_t k = 0; k < kernel_size; ++k) {
+            const ptrdiff_t src_t = static_cast<ptrdiff_t>(t) - static_cast<ptrdiff_t>(state_rows - k);
+            if (src_t >= 0) {
+                const size_t row_off = static_cast<size_t>(src_t) * row_stride;
+                q_acc += to_float(qkv_in[row_off + qc]) * to_float(wq[k]);
+                k_acc += to_float(qkv_in[row_off + kc]) * to_float(wk[k]);
+            }
+        }
+        const float qv = to_float(from_float<T>(q_acc / (1.0f + expf(-q_acc))));
+        const float kv = to_float(from_float<T>(k_acc / (1.0f + expf(-k_acc))));
+        qk_smem[d] = qv;
+        qk_smem[key_dim + d] = kv;
+        q_sum_sq += qv * qv;
+        k_sum_sq += kv * kv;
+    }
+
+    q_sum_sq = block_reduce_sum<256>(q_sum_sq);
+    k_sum_sq = block_reduce_sum<256>(k_sum_sq);
+    const float q_inv_norm = q_scale * rsqrtf(q_sum_sq + eps);
+    const float k_inv_norm = rsqrtf(k_sum_sq + eps);
+
+    for (size_t d = static_cast<size_t>(threadIdx.x); d < key_dim; d += static_cast<size_t>(blockDim.x)) {
+        const T q_val = from_float<T>(qk_smem[d] * q_inv_norm);
+        const T k_val = from_float<T>(qk_smem[key_dim + d] * k_inv_norm);
+        for (size_t rep = 0; rep < repeat_factor; ++rep) {
+            const size_t vh = kh * repeat_factor + rep;
+            const size_t dst = (t * value_heads + vh) * key_dim + d;
+            out_q[dst] = q_val;
+            out_k[dst] = k_val;
+        }
+    }
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_v_kernel(
+    T *__restrict__ out_v,
+    const T *__restrict__ qkv_in,
+    const T *__restrict__ conv_w,
+    size_t seqlen,
+    size_t key_total_dim,
+    size_t value_total_dim,
+    size_t kernel_size,
+    size_t row_stride) {
+    constexpr size_t kTileTokens = 16;
+    const size_t t_base = static_cast<size_t>(blockIdx.x) * kTileTokens;
+    const size_t vc = static_cast<size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (t_base >= seqlen || vc >= value_total_dim) {
+        return;
+    }
+
+    const size_t v_in_col = 2 * key_total_dim + vc;
+    const T *wv = conv_w + v_in_col * kernel_size;
+
+    if (kernel_size == 4) {
+        const float w0 = to_float(wv[0]);
+        const float w1 = to_float(wv[1]);
+        const float w2 = to_float(wv[2]);
+        const float w3 = to_float(wv[3]);
+
+        auto load_v = [&](ptrdiff_t t_idx) -> float {
+            return (t_idx >= 0 && static_cast<size_t>(t_idx) < seqlen)
+                ? to_float(qkv_in[static_cast<size_t>(t_idx) * row_stride + v_in_col])
+                : 0.0f;
+        };
+
+        const ptrdiff_t t_start = static_cast<ptrdiff_t>(t_base);
+        float v0 = load_v(t_start - 3);
+        float v1 = load_v(t_start - 2);
+        float v2 = load_v(t_start - 1);
+
+        const size_t t_end = min(t_base + kTileTokens, seqlen);
+        for (size_t t = t_base; t < t_end; ++t) {
+            const float v3 = to_float(qkv_in[t * row_stride + v_in_col]);
+            const float acc = v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3;
+            v0 = v1;
+            v1 = v2;
+            v2 = v3;
+            out_v[t * value_total_dim + vc] = from_float<T>(acc / (1.0f + expf(-acc)));
+        }
+        return;
+    }
+
+    const size_t state_rows = kernel_size - 1;
+    const size_t t_end = min(t_base + kTileTokens, seqlen);
+    for (size_t t = t_base; t < t_end; ++t) {
+        float acc = 0.0f;
+        for (size_t k = 0; k < kernel_size; ++k) {
+            const ptrdiff_t src_t = static_cast<ptrdiff_t>(t) - static_cast<ptrdiff_t>(state_rows - k);
+            if (src_t >= 0) {
+                acc += to_float(qkv_in[static_cast<size_t>(src_t) * row_stride + v_in_col]) * to_float(wv[k]);
+            }
+        }
+        out_v[t * value_total_dim + vc] = from_float<T>(acc / (1.0f + expf(-acc)));
+    }
+}
+
+template <typename T>
+__global__ void linear_attn_prefill_gates_kernel(
+    float *__restrict__ out_g,
+    float *__restrict__ out_beta,
+    const T *__restrict__ a_in,
+    const T *__restrict__ b_in,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t value_heads,
+    size_t a_stride,
+    size_t b_stride) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = seqlen * value_heads;
+    if (idx >= total) {
+        return;
+    }
+    const size_t t = idx / value_heads;
+    const size_t vh = idx % value_heads;
+    const float a_val = to_float(a_in[t * a_stride + vh]);
+    const float b_val = to_float(b_in[t * b_stride + vh]);
+    const float a_log_val = read_param(a_log, a_log_dtype, vh);
+    const float dt_val = read_param(dt_bias, dt_bias_dtype, vh);
+    out_g[idx] = -expf(a_log_val) * softplus_stable(a_val + dt_val);
+    out_beta[idx] = 1.0f / (1.0f + expf(-b_val));
+}
+
+template <typename T>
+void launch_linear_attn_prefill_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    const std::byte *a_in,
+    const std::byte *b_in,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    size_t row_stride,
+    float eps,
+    float q_scale,
+    cudaStream_t stream) {
+    const size_t key_total_dim = key_heads * key_dim;
+    const size_t value_total_dim = value_heads * value_dim;
+    const size_t qkv_dim = 2 * key_total_dim + value_total_dim;
+    const size_t qkv_stride = (row_stride > 0) ? row_stride : qkv_dim;
+    const size_t a_stride = (row_stride > 0) ? row_stride : value_heads;
+    const size_t b_stride = (row_stride > 0) ? row_stride : value_heads;
+
+    if (kernel_size == 4 && key_dim == 128) {
+        const dim3 qk_grid(
+            static_cast<unsigned int>(CEIL(seqlen, static_cast<size_t>(16))),
+            static_cast<unsigned int>(key_heads));
+        linear_attn_prefill_qk_k4_d128_kernel<T><<<qk_grid, 128, 0, stream>>>(
+            reinterpret_cast<T *>(out_q),
+            reinterpret_cast<T *>(out_k),
+            reinterpret_cast<const T *>(qkv_in),
+            reinterpret_cast<const T *>(conv_w),
+            seqlen,
+            key_heads,
+            value_heads,
+            qkv_stride,
+            eps,
+            q_scale);
+    } else {
+        const dim3 qk_grid(
+            static_cast<unsigned int>(seqlen),
+            static_cast<unsigned int>(key_heads));
+        const size_t qk_smem_bytes = 2 * key_dim * sizeof(float);
+        linear_attn_prefill_qk_general_kernel<T><<<qk_grid, 256, qk_smem_bytes, stream>>>(
+            reinterpret_cast<T *>(out_q),
+            reinterpret_cast<T *>(out_k),
+            reinterpret_cast<const T *>(qkv_in),
+            reinterpret_cast<const T *>(conv_w),
+            seqlen,
+            key_heads,
+            value_heads,
+            key_dim,
+            kernel_size,
+            qkv_stride,
+            eps,
+            q_scale);
+    }
+
+    const dim3 v_grid(
+        static_cast<unsigned int>(CEIL(seqlen, static_cast<size_t>(16))),
+        static_cast<unsigned int>(CEIL(value_total_dim, static_cast<size_t>(128))));
+    linear_attn_prefill_v_kernel<T><<<v_grid, 128, 0, stream>>>(
+        reinterpret_cast<T *>(out_v),
+        reinterpret_cast<const T *>(qkv_in),
+        reinterpret_cast<const T *>(conv_w),
+        seqlen,
+        key_total_dim,
+        value_total_dim,
+        kernel_size,
+        qkv_stride);
+
+    if (conv_state != nullptr && kernel_size > 1) {
+        launch_init_state<T>(
+            conv_state,
+            qkv_in,
+            seqlen,
+            qkv_dim,
+            kernel_size,
+            qkv_stride,
+            stream);
+    }
+
+    const size_t gates_total = seqlen * value_heads;
+    const int gates_grid = static_cast<int>(CEIL(gates_total, static_cast<size_t>(256)));
+    linear_attn_prefill_gates_kernel<T><<<gates_grid, 256, 0, stream>>>(
+        reinterpret_cast<float *>(out_g),
+        reinterpret_cast<float *>(out_beta),
+        reinterpret_cast<const T *>(a_in),
+        reinterpret_cast<const T *>(b_in),
+        a_log,
+        dt_bias,
+        a_log_dtype,
+        dt_bias_dtype,
+        seqlen,
+        value_heads,
+        a_stride,
+        b_stride);
+}
+
 } // namespace
 
 namespace wginfer::models::qwen3_5::nvidia {
@@ -618,6 +1013,7 @@ void causal_conv1d_init_state(
     size_t seqlen,
     size_t channels,
     size_t kernel_size,
+    size_t row_stride,
     wginferStream_t stream) {
     if (kernel_size <= 1 || channels == 0) {
         return;
@@ -625,13 +1021,13 @@ void causal_conv1d_init_state(
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     switch (dtype) {
     case WGINFER_DTYPE_F32:
-        launch_init_state<float>(conv_state, qkv_in, seqlen, channels, kernel_size, cuda_stream);
+        launch_init_state<float>(conv_state, qkv_in, seqlen, channels, kernel_size, row_stride, cuda_stream);
         break;
     case WGINFER_DTYPE_F16:
-        launch_init_state<half>(conv_state, qkv_in, seqlen, channels, kernel_size, cuda_stream);
+        launch_init_state<half>(conv_state, qkv_in, seqlen, channels, kernel_size, row_stride, cuda_stream);
         break;
     case WGINFER_DTYPE_BF16:
-        launch_init_state<__nv_bfloat16>(conv_state, qkv_in, seqlen, channels, kernel_size, cuda_stream);
+        launch_init_state<__nv_bfloat16>(conv_state, qkv_in, seqlen, channels, kernel_size, row_stride, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
@@ -842,6 +1238,64 @@ void linear_attn_decode_prep(
             out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_cur, a_cur, b_cur,
             conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
             key_heads, value_heads, key_dim, value_dim, kernel_size, eps, q_scale, cuda_stream);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_attn_prefill_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    const std::byte *a_in,
+    const std::byte *b_in,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    size_t row_stride,
+    float eps,
+    float q_scale,
+    wginferStream_t stream) {
+    if (seqlen == 0 || key_heads == 0 || value_heads == 0 || kernel_size == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    switch (dtype) {
+    case WGINFER_DTYPE_F32:
+        launch_linear_attn_prefill_prep<float>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_in, a_in, b_in,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            seqlen, key_heads, value_heads, key_dim, value_dim, kernel_size,
+            row_stride, eps, q_scale, cuda_stream);
+        break;
+    case WGINFER_DTYPE_F16:
+        launch_linear_attn_prefill_prep<half>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_in, a_in, b_in,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            seqlen, key_heads, value_heads, key_dim, value_dim, kernel_size,
+            row_stride, eps, q_scale, cuda_stream);
+        break;
+    case WGINFER_DTYPE_BF16:
+        launch_linear_attn_prefill_prep<__nv_bfloat16>(
+            out_q, out_k, out_v, out_g, out_beta, conv_state, qkv_in, a_in, b_in,
+            conv_w, a_log, dt_bias, a_log_dtype, dt_bias_dtype,
+            seqlen, key_heads, value_heads, key_dim, value_dim, kernel_size,
+            row_stride, eps, q_scale, cuda_stream);
         break;
     default:
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);

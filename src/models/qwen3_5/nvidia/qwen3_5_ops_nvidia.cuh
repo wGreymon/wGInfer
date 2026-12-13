@@ -13,6 +13,7 @@ void causal_conv1d_init_state(
     size_t seqlen,
     size_t channels,
     size_t kernel_size,
+    size_t row_stride = 0,
     wginferStream_t stream = nullptr);
 
 void causal_conv1d_step(
@@ -102,6 +103,33 @@ void linear_attn_decode_prep(
     size_t key_dim,
     size_t value_dim,
     size_t kernel_size,
+    float eps,
+    float q_scale,
+    wginferStream_t stream = nullptr);
+
+void linear_attn_prefill_prep(
+    std::byte *out_q,
+    std::byte *out_k,
+    std::byte *out_v,
+    std::byte *out_g,
+    std::byte *out_beta,
+    std::byte *conv_state,
+    const std::byte *qkv_in,
+    const std::byte *a_in,
+    const std::byte *b_in,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t seqlen,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    size_t row_stride,
     float eps,
     float q_scale,
     wginferStream_t stream = nullptr);
