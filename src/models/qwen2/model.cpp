@@ -255,13 +255,10 @@ void Model::ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wg
 
 // transformer block
 void Model::forward_transformer_block(Request &request, size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
-                                      size_t seqlen, size_t total_len, tensor_t pos_ids_q,
+                                      size_t seqlen, size_t total_len, size_t output_rows, tensor_t pos_ids_q,
                                       const std::vector<KVWriteRun> &writes) {
     // 设置设备上下文
     wginfer::core::context().setDevice(_device_type, _device_id);
-
-    // 1. Pre-attention norm
-    ops::rms_norm(x_norm, x, _weights.attn_norm_w[layer_idx], _meta.epsilon);
 
     const size_t q_width = _meta.nh * _meta.dh, kv_width = _meta.nkvh * _meta.dh;
     const auto &qw = _weights.attn_q_w[layer_idx], &kw = _weights.attn_k_w[layer_idx], &vw = _weights.attn_v_w[layer_idx];
@@ -312,11 +309,8 @@ void Model::forward_transformer_block(Request &request, size_t layer_idx, const 
     auto attn_proj = activation(_attn_proj_out, {seqlen, _meta.hs});
     ops::linear(attn_proj, attn_out_flat, _weights.attn_o_w[layer_idx], nullptr);
 
-    // 2.7 残差连接
-    ops::add(x, x, attn_proj);
-
-    // 3. Post-attention norm
-    ops::rms_norm(x_norm, x, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
+    // 2.7 残差连接 + 3. Post-attention norm (fused)
+    ops::fused_add_rms_norm(x_norm, x, attn_proj, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
 
     // 4. MLP
     // x_norm: [seqlen, hs]
@@ -332,8 +326,18 @@ void Model::forward_transformer_block(Request &request, size_t layer_idx, const 
     auto mlp_out = activation(_mlp_out, {seqlen, _meta.hs});
     ops::linear(mlp_out, gate, _weights.mlp_down_w[layer_idx], nullptr);
 
-    // 5. 残差连接
-    ops::add(x, x, mlp_out);
+    // 5. 残差连接 + 下层(或输出) RMSNorm (fused)
+    if (layer_idx + 1 < _meta.nlayer) {
+        ops::fused_add_rms_norm(x_norm, x, mlp_out, _weights.attn_norm_w[layer_idx + 1], _meta.epsilon);
+    } else if (output_rows == seqlen) {
+        ops::fused_add_rms_norm(x_norm, x, mlp_out, _weights.out_norm_w, _meta.epsilon);
+    } else {
+        const size_t tail_start = seqlen - output_rows;
+        ops::fused_add_rms_norm(x_norm->slice(0, 0, output_rows),
+                                x->slice(0, tail_start, seqlen),
+                                mlp_out->slice(0, tail_start, seqlen),
+                                _weights.out_norm_w, _meta.epsilon);
+    }
 }
 
 tensor_t Model::acquire_step_ids(size_t seqlen) {
@@ -382,20 +386,21 @@ tensor_t Model::forward_with_output_rows(Request &request, const tensor_t &input
 
     const auto writes = request._pages ? request._pages->writeRuns(start_pos, seqlen) :
                                         std::vector<KVWriteRun>{{0, start_pos, seqlen}};
-    // 3. Transformer layers
-    for (size_t i = 0; i < _meta.nlayer; ++i) {
-        forward_transformer_block(request, i, x, x_norm, seqlen, total_len, position_ids, writes);
+    // 3. Transformer layers (pre-norm is initialized before layer 0; each layer fuses residual add + next norm).
+    if (_meta.nlayer > 0) {
+        ops::rms_norm(x_norm, x, _weights.attn_norm_w[0], _meta.epsilon);
+        for (size_t i = 0; i < _meta.nlayer; ++i) {
+            forward_transformer_block(request, i, x, x_norm, seqlen, total_len, output_rows, position_ids, writes);
+        }
+    } else {
+        auto hidden = output_rows < seqlen ? x->slice(0, seqlen - output_rows, seqlen) : x;
+        auto out_norm_dst = output_rows < seqlen ? x_norm->slice(0, 0, output_rows) : x_norm;
+        ops::rms_norm(out_norm_dst, hidden, _weights.out_norm_w, _meta.epsilon);
     }
 
-    // The output norm and vocabulary projection operate independently on each row.
-    auto hidden = x;
-    if (output_rows < seqlen) {
-        hidden = hidden->slice(0, seqlen - output_rows, seqlen);
-        x_norm = x_norm->slice(0, 0, output_rows);
-    }
-    ops::rms_norm(x_norm, hidden, _weights.out_norm_w, _meta.epsilon);
+    auto norm_rows = output_rows < seqlen ? x_norm->slice(0, 0, output_rows) : x_norm;
     ensure_tensor(_logits, {output_rows, _meta.voc}, _meta.dtype);
-    ops::linear(_logits, x_norm, _weights.out_embed, nullptr);
+    ops::linear(_logits, norm_rows, _weights.out_embed, nullptr);
 
     return _logits;
 }

@@ -127,7 +127,7 @@ private:
                                       size_t seqlen, size_t total_len, size_t output_rows);
     void ensure_tensor(tensor_t &tensor, const std::vector<size_t> &shape, wginferDataType_t dtype);
     void forward_transformer_block(Request &request, size_t layer_idx, const tensor_t &x, const tensor_t &x_norm,
-                                   size_t seqlen, size_t total_len, tensor_t pos_ids_q,
+                                   size_t seqlen, size_t total_len, size_t output_rows, tensor_t pos_ids_q,
                                    const std::vector<KVWriteRun> &writes);
 
 public:
