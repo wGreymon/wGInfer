@@ -1,117 +1,72 @@
-# 文档
+# 文档与草稿
 docs/
 interview/
+
 # 模型权重
 model.safetensors
 *.safetensors
+*.gguf
 /qwen2_5
 /qwen3_5
 
-# 辅助脚本与 IDE/构建生成
+# 辅助脚本与编译数据库
 .clangd
 compile_commands.json
 clean.sh
 scripts/
 
-# -----------------------------------------------------------------------------
-# 构建与二进制
-# -----------------------------------------------------------------------------
-# CMake build trees
+# 构建与产物
 build/
 build-cmake*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
-
-# Binaries
 bin/
 lib/
 *.so
 *.dll
 *.dylib
 *.pyd
-
-# MacOS Cache
-.DS_Store
-
-# Vscode
-.vscode/
-# But keep configuration files
-!.vscode/c_cpp_properties.json
-!.vscode/settings.json
-
-# Python
-__pycache__/
-
-# Log
-*.log
-
-# Cache
-cache/
-
-# JSON
-*.json
-
-#GGUF
-*.gguf
-
-
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-
-# Distribution / packaging
-build/
 dist/
 *.egg-info/
 .eggs/
 
-# Virtual environments
+# 日志与缓存
+*.log
+cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
 .venv/
 env/
 venv/
 ENV/
 *.env
 *.venv
-
-# PyInstaller
-*.manifest
-*.spec
-
-# Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
-
-# MyPy and other type checking
 .mypy_cache/
 .dmypy.json
 .pyre/
-
-# Test and coverage
 .coverage
 htmlcov/
 .tox/
 .nox/
 .cache/
 .pytest_cache/
-
-# Jupyter Notebook checkpoints
 .ipynb_checkpoints
 
-# IDE and editor settings
+# IDE 与系统文件
 .vscode/
-# But keep configuration files
 !.vscode/c_cpp_properties.json
 !.vscode/settings.json
 .idea/
 *.swp
 *~
-# macOS
 .DS_Store
-
-# Windows
 Thumbs.db
 ehthumbs.db
 desktop.ini

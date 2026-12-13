@@ -5,6 +5,7 @@ project(wGInfer LANGUAGES CXX)
 option(WGINFER_USE_OPENBLAS "Use OpenBLAS for CPU linear kernels" OFF)
 option(WGINFER_ENABLE_NVIDIA "Build NVIDIA CUDA backend" ON)
 option(WGINFER_ENABLE_METAX "Build MetaX backend" OFF)
+option(WGINFER_BUILD_PYTHON "Build pybind11 Python extension module" ON)
 option(WGINFER_COPY_TO_PYTHON "Copy built shared library into python package" ON)
 
 set(MACA_HOME "$ENV{MACA_HOME}" CACHE PATH "MetaX MACA installation root")
@@ -150,12 +151,6 @@ if(WGINFER_ENABLE_NVIDIA)
     find_package(CUDAToolkit REQUIRED)
     target_compile_definitions(wginfer PRIVATE ENABLE_NVIDIA_API)
     target_link_libraries(wginfer PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
-    set_target_properties(
-        wginfer
-        PROPERTIES
-            CUDA_SEPARABLE_COMPILATION ON
-            CUDA_RESOLVE_DEVICE_SYMBOLS ON
-    )
 
     if(NOT MSVC)
         target_compile_options(
@@ -304,6 +299,61 @@ if(WGINFER_COPY_TO_PYTHON)
                 "${CMAKE_CURRENT_SOURCE_DIR}/python/wginfer/libwginfer/$<TARGET_FILE_NAME:wginfer>"
         VERBATIM
     )
+endif()
+
+if(WGINFER_BUILD_PYTHON)
+    find_package(Python3 COMPONENTS Interpreter Development.Module QUIET)
+    if(Python3_FOUND)
+        if(NOT pybind11_FOUND)
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -m pybind11 --cmakedir
+                OUTPUT_VARIABLE WGINFER_PYBIND11_CMAKE_DIR
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+                RESULT_VARIABLE WGINFER_PYBIND11_CMAKE_RES
+            )
+            if(WGINFER_PYBIND11_CMAKE_RES EQUAL 0 AND EXISTS "${WGINFER_PYBIND11_CMAKE_DIR}")
+                list(APPEND CMAKE_PREFIX_PATH "${WGINFER_PYBIND11_CMAKE_DIR}")
+            endif()
+        endif()
+        find_package(pybind11 CONFIG QUIET)
+        if(pybind11_FOUND)
+            file(GLOB_RECURSE WGINFER_PYBIND_SOURCES CONFIGURE_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/*.cpp")
+            pybind11_add_module(_wginfer MODULE ${WGINFER_PYBIND_SOURCES})
+            target_include_directories(
+                _wginfer
+                PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/python/bindings"
+            )
+            target_link_libraries(_wginfer PRIVATE wginfer)
+            add_dependencies(_wginfer wginfer)
+            set(WGINFER_PYTHON_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/python/wginfer")
+            if(WGINFER_COPY_TO_PYTHON)
+                set(WGINFER_PYTHON_OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/python/wginfer")
+            endif()
+            set_target_properties(
+                _wginfer
+                PROPERTIES
+                    LIBRARY_OUTPUT_DIRECTORY "${WGINFER_PYTHON_OUTPUT_DIR}"
+                    BUILD_WITH_INSTALL_RPATH ON
+            )
+            if(APPLE)
+                set_target_properties(_wginfer PROPERTIES INSTALL_RPATH "@loader_path/libwginfer")
+            elseif(UNIX)
+                set_target_properties(_wginfer PROPERTIES INSTALL_RPATH "$ORIGIN/libwginfer")
+            endif()
+            if(NOT MSVC)
+                target_compile_options(_wginfer PRIVATE -Wall -Wextra)
+            endif()
+        else()
+            message(STATUS "pybind11 not found; skipping _wginfer Python extension build.")
+        endif()
+    else()
+        message(STATUS "Python3 Interpreter/Development.Module not found; skipping _wginfer Python extension build.")
+    endif()
 endif()
 
 install(

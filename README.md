@@ -211,13 +211,13 @@ PYTHONPATH=python python test/benchmark_infer.py --device metax --model ~/model_
 
 ### Default
 
-默认构建 `CPU + NVIDIA` 双平台。其余平台需显式开启（本机 RTX 4060 Laptop 测试采用 `Release + SM89` 构建）。
+默认构建 `CPU + NVIDIA` 双平台；当环境中检测到 `Python3` 与 `pybind11` 时，CMake 会同步构建 `pybind11` 扩展 `_wginfer` 并输出到 `python/wginfer/`（本机 RTX 4060 Laptop 测试采用 `Release + SM89` 构建）。
 
 ```bash
 cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake -j
 
-# 针对 RTX 40 系列（SM 8.9）定向编译：
+# 针对 RTX 40 系列（SM 8.9）定向编译 C++ 核心库 + Python 扩展：
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
 cmake --build build -j4
 ```
@@ -239,6 +239,8 @@ cmake --build build-cmake-metax -j
 ```
 
 ## Python Binding
+
+通过 `cmake --build` 默认已自动生成 `python/wginfer/_wginfer*.so`；若需使用 setuptools 独立打包或安装 wheel，也可执行：
 
 ```bash
 cd python
