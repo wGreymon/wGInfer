@@ -23,7 +23,7 @@ int getDeviceCount() {
 }
 
 void setDevice(int device_id) {
-    cudaSetDevice(device_id);
+    CUDA_CHECK(cudaSetDevice(device_id));
 }
 
 int getDevice() {
@@ -32,12 +32,12 @@ int getDevice() {
 }
 
 void deviceSynchronize() {
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 wginferStream_t createStream() {
     cudaStream_t s = nullptr;
-    cudaStreamCreate(&s);
+    CUDA_CHECK(cudaStreamCreate(&s));
     return (wginferStream_t)s;
 }
 
@@ -69,7 +69,11 @@ void freeDevice(void *ptr) {
 
 void *mallocHost(size_t size) {
     void *p = nullptr;
-    cudaMallocHost(&p, size);
+    const auto status = cudaMallocHost(&p, size);
+    if (status == cudaErrorMemoryAllocation && cudaPeekAtLastError() == status) {
+        // The allocator reports OOM via nullptr. Keep it out of the next kernel's launch check.
+        (void)cudaGetLastError();
+    }
     return p;
 }
 

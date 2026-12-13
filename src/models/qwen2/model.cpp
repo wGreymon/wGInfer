@@ -52,15 +52,17 @@ int64_t argmax_host(const std::vector<float> &vals) {
 
 std::vector<float> logits_to_host_f32(tensor_t logits, const WginferRuntimeAPI *api) {
     const size_t n = logits->numel();
+    const wginferMemcpyKind_t copy_kind =
+        (logits->deviceType() == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H;
     std::vector<float> out(n);
     switch (logits->dtype()) {
     case WGINFER_DTYPE_F32: {
-        api->memcpy_sync(out.data(), logits->data(), n * sizeof(float), WGINFER_MEMCPY_D2H);
+        api->memcpy_sync(out.data(), logits->data(), n * sizeof(float), copy_kind);
         break;
     }
     case WGINFER_DTYPE_F16: {
         std::vector<wginfer::fp16_t> tmp(n);
-        api->memcpy_sync(tmp.data(), logits->data(), n * sizeof(wginfer::fp16_t), WGINFER_MEMCPY_D2H);
+        api->memcpy_sync(tmp.data(), logits->data(), n * sizeof(wginfer::fp16_t), copy_kind);
         for (size_t i = 0; i < n; ++i) {
             out[i] = wginfer::utils::cast<float>(tmp[i]);
         }
@@ -68,7 +70,7 @@ std::vector<float> logits_to_host_f32(tensor_t logits, const WginferRuntimeAPI *
     }
     case WGINFER_DTYPE_BF16: {
         std::vector<wginfer::bf16_t> tmp(n);
-        api->memcpy_sync(tmp.data(), logits->data(), n * sizeof(wginfer::bf16_t), WGINFER_MEMCPY_D2H);
+        api->memcpy_sync(tmp.data(), logits->data(), n * sizeof(wginfer::bf16_t), copy_kind);
         for (size_t i = 0; i < n; ++i) {
             out[i] = wginfer::utils::cast<float>(tmp[i]);
         }
@@ -424,7 +426,7 @@ tensor_t Model::forward_with_output_rows(Request &request, const tensor_t &input
 
 // 跑一次前向，只返回下一个token id
 int64_t Model::infer(
-    int64_t *token_ids,
+    const int64_t *token_ids,
     size_t ntoken,
     int top_k,
     float top_p,
@@ -434,7 +436,7 @@ int64_t Model::infer(
 
 int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, int top_k,
                      float top_p, float temperature) {
-    const bool greedy = (top_k == 1) && (top_p >= 1.0f) && (std::abs(temperature - 1.0f) < 1e-6f);
+    const bool greedy = (top_k == 1) || (temperature <= 0.0f);
     if (greedy && ntoken == 1 && _decode_graph && request._pages) {
         const size_t start_pos = request._length;
         const size_t total_len = start_pos + 1;
@@ -470,8 +472,10 @@ int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, 
         ops::argmax(_max_idx, _max_val, last_logits);
 
         int64_t host_result = 0;
+        const wginferMemcpyKind_t copy_kind =
+            (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H;
         wginfer::core::context().runtime().api()->memcpy_sync(
-            &host_result, _max_idx->data(), sizeof(int64_t), WGINFER_MEMCPY_D2H);
+            &host_result, _max_idx->data(), sizeof(int64_t), copy_kind);
         return host_result;
     }
 

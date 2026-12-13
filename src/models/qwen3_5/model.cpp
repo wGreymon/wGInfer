@@ -414,7 +414,7 @@ Model::~Model() {
     for (auto &t : _full_v_cache) t = nullptr;
 }
 
-tensor_t Model::forwardLogits(int64_t *token_ids, size_t ntoken) {
+tensor_t Model::forwardLogits(const int64_t *token_ids, size_t ntoken) {
     CHECK_ARGUMENT(token_ids != nullptr, "Qwen3.5 forwardLogits: token_ids must not be null");
     CHECK_ARGUMENT(ntoken > 0, "Qwen3.5 forwardLogits: ntoken must be positive");
     reset_cache();
@@ -1290,7 +1290,7 @@ int64_t Model::greedyNextToken(tensor_t logits) const {
 }
 
 int64_t Model::infer(
-    int64_t *token_ids,
+    const int64_t *token_ids,
     size_t ntoken,
     int top_k,
     float top_p,
@@ -1299,10 +1299,7 @@ int64_t Model::infer(
     CHECK_ARGUMENT(ntoken > 0, "Qwen3.5 infer: ntoken must be positive");
     wginfer::core::context().setDevice(_device_type, _device_id);
 
-    const bool greedy =
-        (top_k == 1) &&
-        (top_p >= 1.0f) &&
-        (std::abs(temperature - 1.0f) < 1e-6f);
+    const bool greedy = (top_k == 1) || (temperature <= 0.0f);
     if (greedy && _cache_len > 0 && ntoken == 1 && _decode_graph != nullptr) {
         for (size_t i = 0; i < _meta.nlayer; ++i) {
             if (_layer_types[i] == LayerType::FullAttention) {

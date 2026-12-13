@@ -17,9 +17,12 @@ CompletionEvent::CompletionEvent(const WginferRuntimeAPI *api, wginferStream_t s
     }
 }
 
-CompletionEvent::~CompletionEvent() {
-    ScopedDevice scope(_api, _device_id);
-    _api->destroy_event(_event);
+CompletionEvent::~CompletionEvent() noexcept {
+    try {
+        ScopedDevice scope(_api, _device_id);
+        _api->destroy_event(_event);
+    } catch (...) {
+    }
 }
 
 bool CompletionEvent::query() const {

@@ -16,9 +16,12 @@ public:
     ScopedDevice(const ScopedDevice &) = delete;
     ScopedDevice &operator=(const ScopedDevice &) = delete;
 
-    ~ScopedDevice() {
+    ~ScopedDevice() noexcept {
         if (_changed && _previous >= 0) {
-            _api->set_device(_previous);
+            try {
+                _api->set_device(_previous);
+            } catch (...) {
+            }
         }
     }
 

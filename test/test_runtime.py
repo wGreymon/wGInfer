@@ -31,30 +31,33 @@ def test_memcpy(api, size_bytes: int):
     b = torch.ones_like(a)
     device_a = api.malloc_device(size_bytes)
     device_b = api.malloc_device(size_bytes)
+    try:
+        # a -> device_a
+        api.memcpy_sync(
+            device_a,
+            a.data_ptr(),
+            size_bytes,
+            MemcpyKind.H2D,
+        )
+        # device_a -> device_b
+        api.memcpy_sync(
+            device_b,
+            device_a,
+            size_bytes,
+            MemcpyKind.D2D,
+        )
+        # device_b -> b
+        api.memcpy_sync(
+            b.data_ptr(),
+            device_b,
+            size_bytes,
+            MemcpyKind.D2H,
+        )
 
-    # a -> device_a
-    api.memcpy_sync(
-        device_a,
-        a.data_ptr(),
-        size_bytes,
-        MemcpyKind.H2D,
-    )
-    # device_a -> device_b
-    api.memcpy_sync(
-        device_b,
-        device_a,
-        size_bytes,
-        MemcpyKind.D2D,
-    )
-    # device_b -> b
-    api.memcpy_sync(
-        b.data_ptr(),
-        device_b,
-        size_bytes,
-        MemcpyKind.D2H,
-    )
-
-    torch.testing.assert_close(a, b)
+        torch.testing.assert_close(a, b)
+    finally:
+        api.free_device(device_b)
+        api.free_device(device_a)
 
 
 def test_gpu_copy_errors(device_name):

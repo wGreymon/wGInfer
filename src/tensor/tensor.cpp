@@ -231,13 +231,18 @@ void Tensor::debug() const {
     if (this->deviceType() == WGINFER_DEVICE_CPU) {
         debug_print(this->data(), this->shape(), this->strides(), this->dtype());
     } else {
-        auto tmp_tensor = create({this->_storage->size()}, this->dtype());
-        core::context().runtime().api()->memcpy_sync(
-            tmp_tensor->data(),
-            this->data(),
-            this->numel() * this->elementSize(),
-            WGINFER_MEMCPY_D2H);
-        debug_print(tmp_tensor->data(), this->shape(), this->strides(), this->dtype());
+        tensor_t contig = this->isContiguous() ? nullptr : this->contiguous();
+        const Tensor *src = contig ? contig.get() : this;
+        auto tmp_tensor = create(src->shape(), src->dtype(), WGINFER_DEVICE_CPU, 0);
+        if (src->numel() > 0) {
+            core::context().runtime().api()->device_synchronize();
+            core::context().runtime().api()->memcpy_sync(
+                tmp_tensor->data(),
+                src->data(),
+                src->numel() * src->elementSize(),
+                WGINFER_MEMCPY_D2H);
+        }
+        debug_print(tmp_tensor->data(), tmp_tensor->shape(), tmp_tensor->strides(), tmp_tensor->dtype());
     }
 }
 

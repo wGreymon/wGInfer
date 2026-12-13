@@ -17,7 +17,7 @@ Runtime::Runtime(wginferDeviceType_t device_type, int device_id)
 
 Runtime::~Runtime() {
     if (!_is_active) {
-        std::cerr << "Mallicious destruction of inactive runtime." << std::endl;
+        std::cerr << "Destroying inactive runtime." << std::endl;
     }
     _api->destroy_stream(_stream);
     _api = nullptr;

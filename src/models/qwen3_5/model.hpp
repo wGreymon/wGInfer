@@ -206,9 +206,9 @@ public:
     void setLayerWeight(const std::string &name, size_t layer_idx, tensor_t tensor);
 
     void reset_cache();
-    tensor_t forwardLogits(int64_t *token_ids, size_t ntoken);
+    tensor_t forwardLogits(const int64_t *token_ids, size_t ntoken);
     int64_t infer(
-        int64_t *token_ids,
+        const int64_t *token_ids,
         size_t ntoken,
         int top_k = 1,
         float top_p = 1.0f,

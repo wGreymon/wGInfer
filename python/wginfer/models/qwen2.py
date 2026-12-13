@@ -67,7 +67,13 @@ class Qwen2:
         self.meta.voc = text_config.get("vocab_size", 0)
         self.meta.epsilon = text_config.get("rms_norm_eps", 1e-6)
         self.meta.theta = rope_theta_from_text_config(text_config, 1000000.0)
-        self.meta.end_token = text_config.get("eos_token_id", 151643)
+        raw_eos = text_config.get("eos_token_id", 151643)
+        if isinstance(raw_eos, (list, tuple)):
+            self.meta.end_token = int(raw_eos[0]) if raw_eos else 151643
+        elif raw_eos is None:
+            self.meta.end_token = 151643
+        else:
+            self.meta.end_token = int(raw_eos)
 
         self.model = Qwen2Model(self.meta, device, 0, kv_page_size, kv_pool_pages)
         self._paged = self.model.kv_pool_stats()["total_pages"] > 0
@@ -270,8 +276,8 @@ class Qwen2:
         inputs: Sequence[int],
         max_new_tokens: int = None,
         top_k: int = 1,
-        top_p: float = 0.8,
-        temperature: float = 0.8,
+        top_p: float = 1.0,
+        temperature: float = 1.0,
         *,
         ignore_eos: bool = False,
     ):

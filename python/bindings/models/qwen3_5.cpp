@@ -6,6 +6,8 @@
 #include "models/qwen3_5/model.hpp"
 
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace py = pybind11;
@@ -38,10 +40,16 @@ public:
     }
 
     void set_weight(const std::string &name, const std::shared_ptr<PyTensor> &tensor) {
+        if (!tensor) {
+            throw std::invalid_argument("tensor must not be None");
+        }
         model_->setWeight(name, tensor->tensor());
     }
 
     void set_layer_weight(const std::string &name, size_t layer_idx, const std::shared_ptr<PyTensor> &tensor) {
+        if (!tensor) {
+            throw std::invalid_argument("tensor must not be None");
+        }
         model_->setLayerWeight(name, layer_idx, tensor->tensor());
     }
 
@@ -50,13 +58,11 @@ public:
         int top_k,
         float top_p,
         float temperature) {
-        std::vector<int64_t> tokens = token_ids;
-        return model_->infer(tokens.data(), tokens.size(), top_k, top_p, temperature);
+        return model_->infer(token_ids.data(), token_ids.size(), top_k, top_p, temperature);
     }
 
     std::shared_ptr<PyTensor> forward_logits(const std::vector<int64_t> &token_ids) {
-        std::vector<int64_t> tokens = token_ids;
-        return std::make_shared<PyTensor>(model_->forwardLogits(tokens.data(), tokens.size()));
+        return std::make_shared<PyTensor>(model_->forwardLogits(token_ids.data(), token_ids.size()));
     }
 
 private:
@@ -102,17 +108,19 @@ void bind_qwen3_5(py::module_ &m) {
             py::arg("device_id") = 0)
         .def("meta", &PyQwen3_5Model::meta, py::return_value_policy::reference_internal)
         .def("layer_types", &PyQwen3_5Model::layer_types, py::return_value_policy::reference_internal)
-        .def("reset_cache", &PyQwen3_5Model::reset_cache)
-        .def("set_weight", &PyQwen3_5Model::set_weight, py::arg("name"), py::arg("tensor"))
-        .def("set_layer_weight", &PyQwen3_5Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor"))
-        .def("forward_logits", &PyQwen3_5Model::forward_logits, py::arg("token_ids"))
+        .def("reset_cache", &PyQwen3_5Model::reset_cache, py::call_guard<py::gil_scoped_release>())
+        .def("set_weight", &PyQwen3_5Model::set_weight, py::arg("name"), py::arg("tensor").none(false))
+        .def("set_layer_weight", &PyQwen3_5Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor").none(false))
+        .def("forward_logits", &PyQwen3_5Model::forward_logits, py::arg("token_ids"),
+             py::call_guard<py::gil_scoped_release>())
         .def(
             "infer",
             &PyQwen3_5Model::infer,
             py::arg("token_ids"),
             py::arg("top_k") = 1,
             py::arg("top_p") = 1.0f,
-            py::arg("temperature") = 1.0f);
+            py::arg("temperature") = 1.0f,
+            py::call_guard<py::gil_scoped_release>());
 }
 
 } // namespace wginfer::pybind

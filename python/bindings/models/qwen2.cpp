@@ -134,10 +134,16 @@ public:
     std::unique_ptr<qwen2::Request> create_request() { return model_->create_request(); }
 
     void set_weight(const std::string &name, const std::shared_ptr<PyTensor> &tensor) {
+        if (!tensor) {
+            throw std::invalid_argument("tensor must not be None");
+        }
         assign_global_weight(model_->weights(), name, tensor->tensor());
     }
 
     void set_layer_weight(const std::string &name, size_t layer_idx, const std::shared_ptr<PyTensor> &tensor) {
+        if (!tensor) {
+            throw std::invalid_argument("tensor must not be None");
+        }
         if (layer_idx >= model_->meta().nlayer) {
             throw std::out_of_range("Qwen2 layer_idx out of range");
         }
@@ -149,10 +155,9 @@ public:
         int top_k,
         float top_p,
         float temperature) const {
-        std::vector<int64_t> tokens = token_ids;
         return model_->infer(
-            tokens.data(),
-            tokens.size(),
+            token_ids.data(),
+            token_ids.size(),
             top_k,
             top_p,
             temperature);
@@ -184,9 +189,10 @@ void bind_qwen2(py::module_ &m) {
         .def("infer", [](qwen2::Request &request, const std::vector<int64_t> &tokens, int top_k,
                          float top_p, float temperature) {
             return request.infer(tokens.data(), tokens.size(), top_k, top_p, temperature);
-        }, py::arg("token_ids"), py::arg("top_k") = 1, py::arg("top_p") = 1.f, py::arg("temperature") = 1.f)
+        }, py::arg("token_ids"), py::arg("top_k") = 1, py::arg("top_p") = 1.f, py::arg("temperature") = 1.f,
+            py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("page_ids", &qwen2::Request::page_ids, "Physical page IDs in sequence order.")
-        .def("reset_cache", &qwen2::Request::reset_cache)
+        .def("reset_cache", &qwen2::Request::reset_cache, py::call_guard<py::gil_scoped_release>())
         .def("kv_cache_stats", [](const qwen2::Request &request) { return cache_stats(request.kv_cache_stats()); }, cache_stats_doc);
 
     py::class_<PyQwen2Model>(m, "Qwen2Model")
@@ -197,18 +203,19 @@ void bind_qwen2(py::module_ &m) {
             py::arg("device_id") = 0, py::arg("kv_page_size") = py::none(), py::arg("kv_pool_pages") = 0)
         .def("meta", &PyQwen2Model::meta, py::return_value_policy::reference_internal)
         .def("create_request", &PyQwen2Model::create_request, py::keep_alive<0, 1>())
-        .def("reset_cache", &PyQwen2Model::reset_cache)
+        .def("reset_cache", &PyQwen2Model::reset_cache, py::call_guard<py::gil_scoped_release>())
         .def("kv_pool_stats", &PyQwen2Model::kv_pool_stats, "Return tokens per page, total and free pages, and K/V bytes reserved by the model pool.")
         .def("kv_cache_stats", &PyQwen2Model::kv_cache_stats, cache_stats_doc)
-        .def("set_weight", &PyQwen2Model::set_weight, py::arg("name"), py::arg("tensor"))
-        .def("set_layer_weight", &PyQwen2Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor"))
+        .def("set_weight", &PyQwen2Model::set_weight, py::arg("name"), py::arg("tensor").none(false))
+        .def("set_layer_weight", &PyQwen2Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor").none(false))
         .def(
             "infer",
             &PyQwen2Model::infer,
             py::arg("token_ids"),
             py::arg("top_k") = 1,
             py::arg("top_p") = 1.0f,
-            py::arg("temperature") = 1.0f);
+            py::arg("temperature") = 1.0f,
+            py::call_guard<py::gil_scoped_release>());
 }
 
 } // namespace wginfer::pybind

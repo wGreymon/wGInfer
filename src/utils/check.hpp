@@ -1,5 +1,8 @@
+#pragma once
+
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 #define EXCEPTION_LOCATION_MSG \
     " from " << __func__ << " at " << __FILE__ << ":" << __LINE__ << "."
@@ -33,7 +36,7 @@
             std::cerr << "[ERROR] " << message << std::endl   \
                       << "Assertion failed: " << #condition   \
                       << EXCEPTION_LOCATION_MSG << std::endl; \
-            throw std::runtime_error("Assertion failed");     \
+            throw std::runtime_error(std::string("Assertion failed: ") + (message)); \
         }                                                     \
     } while (0)
 

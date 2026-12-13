@@ -199,6 +199,7 @@ public:
             if (_use_mapped_host) {
                 load_decode_meta_kernel<<<1, 4, 0, _stream>>>(
                     reinterpret_cast<DecodeStepMeta *>(_d_meta->data()), _h_meta_dev);
+                CUDA_CHECK(cudaGetLastError());
                 enqueue_decode_ops(meta, weights, pool, packed_qkv_weights, packed_qkv_biases,
                                    packed_mlp_weights, wginfer_stream);
             } else {

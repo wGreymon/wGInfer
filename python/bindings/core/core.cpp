@@ -85,10 +85,11 @@ void bind_runtime(py::module_ &m) {
         .def(py::init<wginferDeviceType_t>(), py::arg("device_type"))
         .def("get_device_count", &PyRuntimeAPI::get_device_count)
         .def("set_device", &PyRuntimeAPI::set_device, py::arg("device_id"))
-        .def("device_synchronize", &PyRuntimeAPI::device_synchronize)
+        .def("device_synchronize", &PyRuntimeAPI::device_synchronize, py::call_guard<py::gil_scoped_release>())
         .def("create_stream", &PyRuntimeAPI::create_stream)
         .def("destroy_stream", &PyRuntimeAPI::destroy_stream, py::arg("stream"))
-        .def("stream_synchronize", &PyRuntimeAPI::stream_synchronize, py::arg("stream"))
+        .def("stream_synchronize", &PyRuntimeAPI::stream_synchronize, py::arg("stream"),
+             py::call_guard<py::gil_scoped_release>())
         .def("record_event", &PyRuntimeAPI::record_event, py::arg("stream") = 0,
              "Record completion of prior work on the current device's stream.")
         .def("malloc_device", &PyRuntimeAPI::malloc_device, py::arg("size"))
@@ -101,7 +102,8 @@ void bind_runtime(py::module_ &m) {
             py::arg("dst"),
             py::arg("src"),
             py::arg("size"),
-            py::arg("kind"))
+            py::arg("kind"),
+            py::call_guard<py::gil_scoped_release>())
         .def(
             "memcpy_async",
             &PyRuntimeAPI::memcpy_async,
@@ -109,7 +111,8 @@ void bind_runtime(py::module_ &m) {
             py::arg("src"),
             py::arg("size"),
             py::arg("kind"),
-            py::arg("stream"));
+            py::arg("stream"),
+            py::call_guard<py::gil_scoped_release>());
 }
 
 void bind_tensor(py::module_ &m) {
@@ -128,9 +131,10 @@ void bind_tensor(py::module_ &m) {
         .def("device_id", &PyTensor::device_id)
         .def("data_ptr", &PyTensor::data_ptr)
         .def("debug", &PyTensor::debug)
-        .def("load", &PyTensor::load, py::arg("src"))
+        .def("load", &PyTensor::load, py::arg("src"), py::call_guard<py::gil_scoped_release>())
         .def("is_contiguous", &PyTensor::is_contiguous)
         .def("contiguous", &PyTensor::contiguous, py::arg("stream") = 0,
+             py::call_guard<py::gil_scoped_release>(),
              "Share a contiguous view or materialize it on the supplied stream.")
         .def("numel", &PyTensor::numel)
         .def("view", &PyTensor::view)
@@ -143,77 +147,102 @@ void bind_tensor(py::module_ &m) {
 
 void bind_ops(py::module_ &m) {
     py::class_<PyOps>(m, "Ops")
-        .def_static("add", &PyOps::add, py::arg("c"), py::arg("a"), py::arg("b"), py::arg("stream") = 0,
+        .def_static("add", &PyOps::add,
+                    py::arg("c").none(false),
+                    py::arg("a").none(false),
+                    py::arg("b").none(false),
+                    py::arg("stream") = 0,
+                    py::call_guard<py::gil_scoped_release>(),
                     "Add on the tensors' device stream (0 selects the default). "
                     "For each input, c must cover the same bytes or be disjoint. "
                     "Keep buffers and stream alive until completion.")
-        .def_static("argmax", &PyOps::argmax, py::arg("max_idx"), py::arg("max_val"), py::arg("vals"))
-        .def_static("embedding", &PyOps::embedding, py::arg("out"), py::arg("index"), py::arg("weight"))
-        .def_static("linear", &PyOps::linear, py::arg("out"), py::arg("inp"), py::arg("weight"),
-                    py::arg("bias") = py::none(), py::arg("stream") = 0,
+        .def_static("argmax", &PyOps::argmax,
+                    py::arg("max_idx").none(false),
+                    py::arg("max_val").none(false),
+                    py::arg("vals").none(false),
+                    py::call_guard<py::gil_scoped_release>())
+        .def_static("embedding", &PyOps::embedding,
+                    py::arg("out").none(false),
+                    py::arg("index").none(false),
+                    py::arg("weight").none(false),
+                    py::call_guard<py::gil_scoped_release>())
+        .def_static("linear", &PyOps::linear,
+                    py::arg("out").none(false),
+                    py::arg("inp").none(false),
+                    py::arg("weight").none(false),
+                    py::arg("bias") = py::none(),
+                    py::arg("stream") = 0,
+                    py::call_guard<py::gil_scoped_release>(),
                     "Run Linear on the tensors' device stream (0 selects the default). "
                     "Keep buffers and stream alive until completion.")
         .def_static(
             "linear_attention",
-            [](const std::shared_ptr<PyTensor> &out,
-               const std::shared_ptr<PyTensor> &q,
-               const std::shared_ptr<PyTensor> &k,
-               const std::shared_ptr<PyTensor> &v,
-               const std::shared_ptr<PyTensor> &g,
-               const std::shared_ptr<PyTensor> &beta,
-               py::object initial_state,
-               py::object final_state) {
-                std::shared_ptr<PyTensor> initial_state_tensor;
-                std::shared_ptr<PyTensor> final_state_tensor;
-                if (!initial_state.is_none()) {
-                    initial_state_tensor = initial_state.cast<std::shared_ptr<PyTensor>>();
-                }
-                if (!final_state.is_none()) {
-                    final_state_tensor = final_state.cast<std::shared_ptr<PyTensor>>();
-                }
-                PyOps::linear_attention(
-                    out,
-                    q,
-                    k,
-                    v,
-                    g,
-                    beta,
-                    initial_state_tensor,
-                    final_state_tensor);
-            },
-            py::arg("out"),
-            py::arg("q"),
-            py::arg("k"),
-            py::arg("v"),
-            py::arg("g"),
-            py::arg("beta"),
+            &PyOps::linear_attention,
+            py::arg("out").none(false),
+            py::arg("q").none(false),
+            py::arg("k").none(false),
+            py::arg("v").none(false),
+            py::arg("g").none(false),
+            py::arg("beta").none(false),
             py::arg("initial_state") = py::none(),
-            py::arg("final_state") = py::none())
-        .def_static("causal_conv1d", &PyOps::causal_conv1d, py::arg("out"), py::arg("inp"), py::arg("weight"))
+            py::arg("final_state") = py::none(),
+            py::call_guard<py::gil_scoped_release>())
+        .def_static("causal_conv1d", &PyOps::causal_conv1d,
+                    py::arg("out").none(false),
+                    py::arg("inp").none(false),
+                    py::arg("weight").none(false),
+                    py::call_guard<py::gil_scoped_release>())
         .def_static(
             "gated_rms_norm",
             &PyOps::gated_rms_norm,
-            py::arg("out"),
-            py::arg("inp"),
-            py::arg("gate"),
-            py::arg("weight"),
-            py::arg("eps"))
-        .def_static("rearrange", &PyOps::rearrange, py::arg("out"), py::arg("inp"), py::arg("stream") = 0)
-        .def_static("rms_norm", &PyOps::rms_norm, py::arg("out"), py::arg("inp"), py::arg("weight"), py::arg("eps"))
-        .def_static("rope", &PyOps::rope, py::arg("out"), py::arg("inp"), py::arg("pos_ids"), py::arg("theta"))
+            py::arg("out").none(false),
+            py::arg("inp").none(false),
+            py::arg("gate").none(false),
+            py::arg("weight").none(false),
+            py::arg("eps"),
+            py::call_guard<py::gil_scoped_release>())
+        .def_static("rearrange", &PyOps::rearrange,
+                    py::arg("out").none(false),
+                    py::arg("inp").none(false),
+                    py::arg("stream") = 0,
+                    py::call_guard<py::gil_scoped_release>())
+        .def_static("rms_norm", &PyOps::rms_norm,
+                    py::arg("out").none(false),
+                    py::arg("inp").none(false),
+                    py::arg("weight").none(false),
+                    py::arg("eps"),
+                    py::call_guard<py::gil_scoped_release>())
+        .def_static("rope", &PyOps::rope,
+                    py::arg("out").none(false),
+                    py::arg("inp").none(false),
+                    py::arg("pos_ids").none(false),
+                    py::arg("theta"),
+                    py::call_guard<py::gil_scoped_release>())
         .def_static("split_qkv_rope", [](const PyTensor &q, const PyTensor &k, const PyTensor &v,
                                          const PyTensor &packed, const PyTensor &pos, float theta) {
             ops::split_qkv_rope(q.tensor(), k.tensor(), v.tensor(), packed.tensor(), pos.tensor(), theta);
-        }, py::arg("q"), py::arg("k"), py::arg("v"), py::arg("packed"), py::arg("pos_ids"), py::arg("theta"))
+        },
+                    py::arg("q").none(false),
+                    py::arg("k").none(false),
+                    py::arg("v").none(false),
+                    py::arg("packed").none(false),
+                    py::arg("pos_ids").none(false),
+                    py::arg("theta"),
+                    py::call_guard<py::gil_scoped_release>())
         .def_static(
             "self_attention",
             &PyOps::self_attention,
-            py::arg("attn_val"),
-            py::arg("q"),
-            py::arg("k"),
-            py::arg("v"),
-            py::arg("scale"))
-        .def_static("swiglu", &PyOps::swiglu, py::arg("out"), py::arg("gate"), py::arg("up"),
+            py::arg("attn_val").none(false),
+            py::arg("q").none(false),
+            py::arg("k").none(false),
+            py::arg("v").none(false),
+            py::arg("scale"),
+                    py::call_guard<py::gil_scoped_release>())
+        .def_static("swiglu", &PyOps::swiglu,
+                    py::arg("out").none(false),
+                    py::arg("gate").none(false),
+                    py::arg("up").none(false),
+                    py::call_guard<py::gil_scoped_release>(),
                     "Write silu(gate) * up to out. For each input, out must cover the same bytes or be disjoint.");
 }
 

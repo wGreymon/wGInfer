@@ -8,7 +8,7 @@ namespace wginfer::device {
 class CompletionEvent {
 public:
     CompletionEvent(const WginferRuntimeAPI *api, wginferStream_t stream);
-    ~CompletionEvent();
+    ~CompletionEvent() noexcept;
     CompletionEvent(const CompletionEvent &) = delete;
     CompletionEvent &operator=(const CompletionEvent &) = delete;
 

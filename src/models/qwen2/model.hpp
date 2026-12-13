@@ -153,7 +153,7 @@ public:
 
     // 推理：生成下一个 token
     int64_t infer(
-        int64_t *token_ids,
+        const int64_t *token_ids,
         size_t ntoken,
         int top_k = 1,
         float top_p = 1.0f,

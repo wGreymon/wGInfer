@@ -30,20 +30,21 @@ Context::Context() {
 }
 
 Context::~Context() {
-    // Destroy current runtime first.
-    delete _current_runtime;
+    Runtime *current = _current_runtime;
+    _current_runtime = nullptr;
+    delete current;
 
-    for (auto &runtime_entry : _runtime_map) {
-        std::vector<Runtime *> runtimes = runtime_entry.second;
-        for (auto runtime : runtimes) {
-            if (runtime != nullptr && runtime != _current_runtime) {
+    for (auto &[device_type, runtimes] : _runtime_map) {
+        (void)device_type;
+        for (auto *&runtime : runtimes) {
+            if (runtime != nullptr && runtime != current) {
                 runtime->_activate();
                 delete runtime;
             }
+            runtime = nullptr;
         }
         runtimes.clear();
     }
-    _current_runtime = nullptr;
     _runtime_map.clear();
 }
 
@@ -51,7 +52,9 @@ Context::~Context() {
 void Context::setDevice(wginferDeviceType_t device_type, int device_id) {
     // If doest not match the current runtime.
     if (_current_runtime == nullptr || _current_runtime->deviceType() != device_type || _current_runtime->deviceId() != device_id) {
-        auto &runtimes = _runtime_map[device_type];
+        auto it = _runtime_map.find(device_type);
+        CHECK_ARGUMENT(it != _runtime_map.end(), "invalid device type");
+        auto &runtimes = it->second;
         CHECK_ARGUMENT((size_t)device_id < runtimes.size() && device_id >= 0, "invalid device id");
         if (_current_runtime != nullptr) {
             _current_runtime->_deactivate();

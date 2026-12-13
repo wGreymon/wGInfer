@@ -11,7 +11,7 @@
   - **`Qwen2`（以 `DeepSeek-R1-Distill-Qwen-1.5B` 验证）**：完整 C++ 推理主链、单请求 **Paged KV Cache**、自研 Tensor Core **FlashAttention Prefill**（`dh=64/128`）、**Paged Split-KV Flash-Decoding**、**Persistent CUDA Graph Decode**，以及 greedy / top-k / top-p / temperature 采样与 `Transformers` token 对齐。
   - **`Qwen3.5`（`text-only` 路径，已验证 `Qwen3.5-2B` / `Qwen3.5-4B`）**：原生支持 `Gated DeltaNet (linear_attention)` 与 `Full Attention (dh=256, partial RoPE)` 混合架构（自动跳过多模态 `vision_tower` 与 `mtp` 权重）；自研 **Chunked Tensor Core GDN Prefill**、融合 **GDN Decode**（`conv1d + QK-L2Norm + 递推状态更新 + Gated RMSNorm`）、4-warp `cp.async` Tensor Core **FlashAttention (`dh=256`)**、融合 **Decode GEMV 算子族**（`gate+up+SwiGLU` / `proj+Add+RMSNorm` / 单阶段 `lm_head+argmax`），以及 **Persistent CUDA Graph Decode**（将单步内核启动数由 `252` 压减至 `134`）。
 - **SM89 实测达到工业级引擎水平**：在 **RTX 4060 Laptop（SM 8.9, BF16, concurrency=1）** 上，Decode 端到端有效显存带宽利用率达 **91.9%–94.2%**（硬件理论峰值 `256.03 GB/s`）；在 `1k/1k`、`1k/8k`、`8k/1k` 三个典型场景下，`Qwen3.5-2B` 全面超越 `SGLang 0.5.23`（3-0 领先）并相比 `Hugging Face Transformers` 获得 **2.39x–2.40x** 加速，`DeepSeek-R1-Distill-Qwen-1.5B` 吞吐、TPOT 与 P99 ITL 均超越或追平 `SGLang 0.5.23` 并相比 `Transformers` 获得 **1.80x–2.08x** 加速。
-- **工程与服务生态**：内置高精度 token 对齐测试、GoogleTest 单元测试、Serving 风格延迟/吞吐基准脚本（`E2EL / TTFT / TPOT / P99 ITL`）以及基于 FastAPI 的本地 Web 聊天服务与 CLI 客户端。
+- **工程与服务生态**：内置高精度 token 对齐测试、C++ 单元测试（CTest）、Serving 风格延迟/吞吐基准脚本（`E2EL / TTFT / TPOT / P99 ITL`）以及基于 FastAPI 的本地 Web 聊天服务与 CLI 客户端。
 
 ---
 

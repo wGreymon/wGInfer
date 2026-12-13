@@ -16,7 +16,7 @@ def torch_to_wginfer_memcpy_kind(torch_tensor: torch.Tensor, dst_device_name: st
     src_is_cpu = torch_tensor.device.type == "cpu"
     dst_is_cpu = dst_device_name == "cpu"
     if src_is_cpu and dst_is_cpu:
-        return MemcpyKind.D2D
+        return MemcpyKind.H2H
     if src_is_cpu and not dst_is_cpu:
         return MemcpyKind.H2D
     if (not src_is_cpu) and dst_is_cpu:
@@ -28,7 +28,7 @@ def wginfer_to_torch_memcpy_kind(src_device_type: DeviceType, torch_tensor: torc
     src_is_cpu = src_device_type == DeviceType.CPU
     dst_is_cpu = torch_tensor.device.type == "cpu"
     if src_is_cpu and dst_is_cpu:
-        return MemcpyKind.D2D
+        return MemcpyKind.H2H
     if src_is_cpu and not dst_is_cpu:
         return MemcpyKind.H2D
     if (not src_is_cpu) and dst_is_cpu:
@@ -38,13 +38,13 @@ def wginfer_to_torch_memcpy_kind(src_device_type: DeviceType, torch_tensor: torc
 
 def host_to_wginfer_memcpy_kind(device_name: str):
     if device_name == "cpu":
-        return MemcpyKind.D2D
+        return MemcpyKind.H2H
     return MemcpyKind.H2D
 
 
 def wginfer_to_host_memcpy_kind(device_type: DeviceType):
     if device_type == DeviceType.CPU:
-        return MemcpyKind.D2D
+        return MemcpyKind.H2H
     return MemcpyKind.D2H
 
 
@@ -172,11 +172,12 @@ def check_equal(
     assert torch_dtype(dtype_name(wginfer_result.dtype())) == torch_answer.dtype
 
     right = 0
-    for i in range(len(shape)):
-        if strides[i] > 0:
-            right += strides[i] * (shape[i] - 1)
-        else:  # TODO: Support negative strides in the future
-            raise ValueError("Negative strides are not supported yet")
+    if 0 not in shape:
+        for i in range(len(shape)):
+            if strides[i] > 0:
+                right += strides[i] * max(shape[i] - 1, 0)
+            else:  # TODO: Support negative strides in the future
+                raise ValueError("Negative strides are not supported yet")
 
     tmp = torch.zeros(
         (right + 1,),
@@ -213,11 +214,11 @@ def benchmark(torch_func, wginfer_func, device_name, warmup=10, repeat=100):
         for _ in range(warmup):
             func()
         api.device_synchronize()
-        start = time.time()
+        start = time.perf_counter()
         for _ in range(repeat):
             func()
         api.device_synchronize()
-        end = time.time()
+        end = time.perf_counter()
         return (end - start) / repeat
 
     torch_time = time_op(torch_func)
