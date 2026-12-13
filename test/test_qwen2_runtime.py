@@ -1,6 +1,7 @@
 """Offline Qwen2 cache regression and optional single-request timing."""
 
 import argparse
+import os
 import statistics
 import tempfile
 import time
@@ -214,6 +215,147 @@ def check_paged_requests(reference, device):
     assert free_pages() == 4
 
 
+@torch.inference_mode()
+def check_cuda_graph_decode(device):
+    config = Qwen2Config(
+        vocab_size=97,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=4300,
+        tie_word_embeddings=False,
+        eos_token_id=96,
+        attn_implementation="eager",
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(19)
+        reference = Qwen2ForCausalLM(config).to(torch.bfloat16).eval()
+
+    def run_sequence(engine):
+        outputs = []
+        a, b = engine.create_request(), engine.create_request()
+        # Prefill across 256 boundary and exercise grouped_decode_attention_splits.
+        tok_a = a.infer(prompt_tokens(250))
+        outputs.append(("a_prefill", tok_a))
+        tok_b = b.infer(prompt_tokens(100))
+        outputs.append(("b_prefill", tok_b))
+        for step in range(12):
+            tok_a = a.infer([tok_a])
+            outputs.append(("a_dec", step, tok_a))
+            tok_b = b.infer([tok_b])
+            outputs.append(("b_dec", step, tok_b))
+        a.reset_cache()
+
+        # Fragmented long sequence > 4096 tokens (multi-tile per split).
+        c = engine.create_request()
+        tok_c = c.infer(prompt_tokens(4150))
+        outputs.append(("c_prefill", tok_c))
+        for step in range(8):
+            tok_c = c.infer([tok_c])
+            outputs.append(("c_dec", step, tok_c))
+        for step in range(4):
+            tok_b = b.infer([tok_b])
+            outputs.append(("b_tail", step, tok_b))
+
+        # Replace a weight tensor with a fresh copy to verify signature-change re-capture.
+        w = reference.model.layers[0].input_layernorm.weight.detach().contiguous()
+        fresh = Tensor(w.shape, dtype=DataType.BF16, device=device)
+        fresh.load(w.data_ptr())
+        engine.model.set_layer_weight("attn_norm_w", 0, fresh)
+        for step in range(4):
+            tok_c = c.infer([tok_c])
+            outputs.append(("c_recapture", step, tok_c))
+
+        # Replace gate_proj with a separate allocation to also verify unpacked-MLP fallback after packed-MLP capture.
+        gw = reference.model.layers[0].mlp.gate_proj.weight.detach().contiguous()
+        fresh_gate = Tensor(gw.shape, dtype=DataType.BF16, device=device)
+        fresh_gate.load(gw.data_ptr())
+        engine.model.set_layer_weight("mlp_gate_w", 0, fresh_gate)
+        for step in range(4):
+            tok_c = c.infer([tok_c])
+            outputs.append(("c_unpacked_mlp", step, tok_c))
+        return outputs
+
+    with tempfile.TemporaryDirectory() as directory:
+        reference.save_pretrained(directory)
+        saved_disable = os.environ.get("WGINFER_DISABLE_CUDA_GRAPH")
+        try:
+            os.environ["WGINFER_DISABLE_CUDA_GRAPH"] = "1"
+            eager_engine = create_model("qwen2", directory, device, kv_page_size=16, kv_pool_pages=275)
+            expected = run_sequence(eager_engine)
+            del eager_engine
+
+            os.environ.pop("WGINFER_DISABLE_CUDA_GRAPH", None)
+            graph_engine = create_model("qwen2", directory, device, kv_page_size=16, kv_pool_pages=275)
+            actual = run_sequence(graph_engine)
+            assert actual == expected, (actual, expected)
+            del graph_engine
+        finally:
+            if saved_disable is None:
+                os.environ.pop("WGINFER_DISABLE_CUDA_GRAPH", None)
+            else:
+                os.environ["WGINFER_DISABLE_CUDA_GRAPH"] = saved_disable
+
+    # Exercise tensor_decode_attention_splits (heads_per_kv = 4, dh = 64) across <=8192 and >8192.
+    mma_config = Qwen2Config(
+        vocab_size=97,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        max_position_embeddings=8300,
+        tie_word_embeddings=False,
+        eos_token_id=96,
+        attn_implementation="eager",
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(29)
+        mma_ref = Qwen2ForCausalLM(mma_config).to(torch.bfloat16).eval()
+
+    def run_mma_sequence(engine):
+        outputs = []
+        a = engine.create_request()
+        b = engine.create_request()
+        # Fragment pages between requests before crossing 8192 (multi-tile per split at 128 splits).
+        tok_a = a.infer(prompt_tokens(60))
+        tok_b = b.infer(prompt_tokens(8160))
+        outputs.append(("a0", tok_a))
+        outputs.append(("b0", tok_b))
+        for step in range(4):
+            tok_a = a.infer([tok_a])
+            tok_b = b.infer([tok_b])
+            outputs.append(("a", step, tok_a))
+            outputs.append(("b", step, tok_b))
+        a.reset_cache()
+        for step in range(36):
+            tok_b = b.infer([tok_b])
+            outputs.append(("b_long", step, tok_b))
+        return outputs
+
+    with tempfile.TemporaryDirectory() as directory:
+        mma_ref.save_pretrained(directory)
+        saved_disable = os.environ.get("WGINFER_DISABLE_CUDA_GRAPH")
+        try:
+            os.environ["WGINFER_DISABLE_CUDA_GRAPH"] = "1"
+            eager_engine = create_model("qwen2", directory, device, kv_page_size=16, kv_pool_pages=520)
+            expected = run_mma_sequence(eager_engine)
+            del eager_engine
+
+            os.environ.pop("WGINFER_DISABLE_CUDA_GRAPH", None)
+            graph_engine = create_model("qwen2", directory, device, kv_page_size=16, kv_pool_pages=520)
+            actual = run_mma_sequence(graph_engine)
+            assert actual == expected, (actual, expected)
+            del graph_engine
+        finally:
+            if saved_disable is None:
+                os.environ.pop("WGINFER_DISABLE_CUDA_GRAPH", None)
+            else:
+                os.environ["WGINFER_DISABLE_CUDA_GRAPH"] = saved_disable
+
+
 def benchmark_generation(engine, device):
     api = RuntimeAPI(device)
     warmup, repeats, decode_steps = 2, 10, 8
@@ -266,6 +408,8 @@ if __name__ == "__main__":
         check_request_isolation(reference, engine)
         check_paged_requests(reference, device)
         check_optional_qkv_biases(reference, device)
+        if device == DeviceType.NVIDIA:
+            check_cuda_graph_decode(device)
         print(f"Qwen2 cache and greedy generation passed on {args.device}, output={output}")
         if args.benchmark:
             benchmark_generation(engine, device)

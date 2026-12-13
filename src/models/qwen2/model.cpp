@@ -16,6 +16,8 @@ namespace wginfer::models::qwen2 {
 
 namespace {
 
+std::atomic<uint64_t> g_next_request_id{1};
+
 std::shared_ptr<KVPagePool> make_pool(const ModelMeta &m, wginferDeviceType_t device, int device_id,
                                       std::optional<size_t> page_size, size_t pages) {
     const size_t size = page_size.value_or(device == WGINFER_DEVICE_METAX ? 0 : 16);
@@ -162,7 +164,11 @@ int64_t sample_from_logits(
 Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_id,
              std::optional<size_t> page_size, size_t pool_pages)
     : _meta(meta), _device_type(device_type), _device_id(device_id),
-      _pool(make_pool(meta, device_type, device_id, page_size, pool_pages)), _default_request(*this) {
+      _pool(make_pool(meta, device_type, device_id, page_size, pool_pages)),
+#ifdef ENABLE_NVIDIA_API
+      _decode_graph((device_type == WGINFER_DEVICE_NVIDIA && _pool) ? create_nvidia_decode_graph(device_id) : nullptr),
+#endif
+      _default_request(*this) {
     // 初始化权重数组
     _weights.attn_norm_w.resize(_meta.nlayer);
     _weights.attn_q_w.resize(_meta.nlayer);
@@ -179,10 +185,12 @@ Model::Model(const ModelMeta &meta, wginferDeviceType_t device_type, int device_
 }
 
 Model::~Model() {
+    _decode_graph.reset();
     // 智能指针会自动管理内存
 }
 
-Request::Request(Model &model) : _model(model) {
+Request::Request(Model &model)
+    : _model(model), _id(g_next_request_id.fetch_add(1, std::memory_order_relaxed)) {
     if (model._pool) {
         _pages = std::make_unique<KVPageTable>(model._pool);
         return;
@@ -207,6 +215,7 @@ void Request::reset_cache() {
     std::lock_guard<std::mutex> lock(_model._execution);
     if (_pages) _pages->reset();
     _length = 0;
+    ++_epoch;
 }
 
 KVCacheStats Request::kv_cache_stats() const {
@@ -368,6 +377,7 @@ tensor_t Model::forward(tensor_t input_ids, size_t seqlen, size_t total_len) {
 
 tensor_t Model::forward_with_output_rows(Request &request, const tensor_t &input_ids, const tensor_t &position_ids,
                                          size_t seqlen, size_t total_len, size_t output_rows) {
+    _graph_needs_sync_from_default = true;
     // 1. Embedding
     auto x = activation(_x, {seqlen, _meta.hs});
     ops::embedding(x, input_ids, _weights.in_embed);
@@ -424,6 +434,21 @@ int64_t Model::infer(
 
 int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, int top_k,
                      float top_p, float temperature) {
+    const bool greedy = (top_k == 1) && (top_p >= 1.0f) && (std::abs(temperature - 1.0f) < 1e-6f);
+    if (greedy && ntoken == 1 && _decode_graph && request._pages) {
+        const size_t start_pos = request._length;
+        const size_t total_len = start_pos + 1;
+        const size_t page_size = _pool->pageSize();
+        const size_t write_row =
+            static_cast<size_t>(request._pages->ids().at(start_pos / page_size)) * page_size +
+            (start_pos % page_size);
+        if (auto token = _decode_graph->try_infer_greedy(
+                _meta, _weights, *_pool, *request._pages, request._id, request._epoch,
+                token_ids[0], start_pos, total_len, write_row, _graph_needs_sync_from_default)) {
+            return *token;
+        }
+    }
+
     auto step_ids = acquire_step_ids(ntoken);
     step_ids->load(token_ids);
 
@@ -438,7 +463,6 @@ int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, 
     // 获取最后一个 token 的 logits
     tensor_t last_logits = logits->view({_meta.voc});
 
-    const bool greedy = (top_k == 1) && (top_p >= 1.0f) && (std::abs(temperature - 1.0f) < 1e-6f);
     if (greedy) {
         // Fast path: keep current argmax operator pipeline.
         ensure_tensor(_max_idx, {1}, WGINFER_DTYPE_I64);

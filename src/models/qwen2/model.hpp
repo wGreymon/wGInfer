@@ -1,5 +1,6 @@
 #pragma once
 
+#include "decode_graph.hpp"
 #include "../../ops/argmax/op.hpp"
 #include "../../kv_cache/page_pool.hpp"
 #include "../../ops/embedding/op.hpp"
@@ -10,6 +11,8 @@
 #include "../../ops/swiglu/op.hpp"
 #include "../../tensor/tensor.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -76,6 +79,8 @@ class Request {
     std::vector<tensor_t> _keys, _values;
     std::unique_ptr<KVPageTable> _pages;
     size_t _length = 0;
+    uint64_t _id = 0;
+    uint64_t _epoch = 0;
 
     explicit Request(Model &model);
     void check_append(size_t count) const;
@@ -100,6 +105,8 @@ private:
 
     std::mutex _execution;
     std::shared_ptr<KVPagePool> _pool;
+    std::unique_ptr<DecodeGraph> _decode_graph;
+    bool _graph_needs_sync_from_default = true;
     Request _default_request;
 
     // 临时张量（避免重复分配）

@@ -29,25 +29,29 @@ namespace wginfer::ops::nvidia {
 
 void embedding(std::byte *out, const std::byte *index, const std::byte *weight,
                wginferDataType_t type, size_t index_numel,
-               size_t embedding_dim) {
+               size_t embedding_dim, wginferStream_t stream) {
+    if (index_numel == 0 || embedding_dim == 0) {
+        return;
+    }
 
     const int block_size = 256;
     const int grid_size = index_numel;
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
 
     switch (type) {
     case WGINFER_DTYPE_F32:
-        embedding_kernel<float><<<grid_size, block_size>>>(
+        embedding_kernel<float><<<grid_size, block_size, 0, cuda_stream>>>(
             reinterpret_cast<float *>(out),
             reinterpret_cast<const int64_t *>(index),
             reinterpret_cast<const float *>(weight), index_numel, embedding_dim);
         break;
     case WGINFER_DTYPE_F16:
-        embedding_kernel<half><<<grid_size, block_size>>>(
+        embedding_kernel<half><<<grid_size, block_size, 0, cuda_stream>>>(
             reinterpret_cast<half *>(out), reinterpret_cast<const int64_t *>(index),
             reinterpret_cast<const half *>(weight), index_numel, embedding_dim);
         break;
     case WGINFER_DTYPE_BF16:
-        embedding_kernel<__nv_bfloat16><<<grid_size, block_size>>>(
+        embedding_kernel<__nv_bfloat16><<<grid_size, block_size, 0, cuda_stream>>>(
             reinterpret_cast<__nv_bfloat16 *>(out),
             reinterpret_cast<const int64_t *>(index),
             reinterpret_cast<const __nv_bfloat16 *>(weight), index_numel,
