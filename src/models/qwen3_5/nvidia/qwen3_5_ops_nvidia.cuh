@@ -134,4 +134,29 @@ void linear_attn_prefill_prep(
     float q_scale,
     wginferStream_t stream = nullptr);
 
+bool try_linear_attn_decode_fused(
+    std::byte *out_gated,
+    std::byte *conv_state,
+    std::byte *recurrent_state,
+    const std::byte *qkv_cur,
+    const std::byte *z_cur,
+    const std::byte *a_cur,
+    const std::byte *b_cur,
+    const std::byte *conv_w,
+    const std::byte *a_log,
+    const std::byte *dt_bias,
+    const std::byte *norm_w,
+    wginferDataType_t dtype,
+    wginferDataType_t a_log_dtype,
+    wginferDataType_t dt_bias_dtype,
+    size_t key_heads,
+    size_t value_heads,
+    size_t key_dim,
+    size_t value_dim,
+    size_t kernel_size,
+    float qk_eps,
+    float q_scale,
+    float norm_eps,
+    wginferStream_t stream = nullptr);
+
 } // namespace wginfer::models::qwen3_5::nvidia

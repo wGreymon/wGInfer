@@ -5,11 +5,9 @@
 #include "../../../core/context/context.hpp"
 #include "../../../device/scoped_device.hpp"
 #include "../../../ops/argmax/nvidia/argmax_nvidia.cuh"
-#include "../../../ops/embedding/nvidia/embedding_nvidia.cuh"
 #include "../../../ops/gated_rms_norm/nvidia/gated_rms_norm_nvidia.cuh"
 #include "../../../ops/linear/op.hpp"
 #include "../../../ops/linear_attention/nvidia/linear_attention_nvidia.cuh"
-#include "../../../ops/mul_sigmoid/nvidia/mul_sigmoid_nvidia.cuh"
 #include "../../../ops/rms_norm/nvidia/rms_norm_nvidia.cuh"
 #include "../../../ops/self_attention/nvidia/self_attention_nvidia.cuh"
 #include "../../../ops/swiglu/nvidia/swiglu_nvidia.cuh"
@@ -38,12 +36,186 @@ struct DecodeStepMeta {
     size_t total_len;
 };
 
-__global__ void load_decode_meta_kernel(DecodeStepMeta *dst, const DecodeStepMeta *src) {
-    static_assert(sizeof(DecodeStepMeta) == 3 * sizeof(uint64_t));
-    if (threadIdx.x < 3) {
-        reinterpret_cast<uint64_t *>(dst)[threadIdx.x] =
-            reinterpret_cast<const uint64_t *>(src)[threadIdx.x];
+__device__ __forceinline__ float block_reduce_sum_256(float sum_sq, float *s_warp) {
+    constexpr int kWarps = 256 / 32;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
     }
+    if (lane == 0) {
+        s_warp[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    float total_sq = (lane < kWarps) ? s_warp[lane] : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        total_sq += __shfl_xor_sync(0xffffffff, total_sq, off);
+    }
+    return total_sq;
+}
+
+template <typename T>
+__global__ void decode_entry_embed_rms_norm_kernel(
+    DecodeStepMeta *meta_dst,
+    const DecodeStepMeta *meta_src,
+    T *__restrict__ x_out,
+    T *__restrict__ x_norm_out,
+    const T *__restrict__ in_embed,
+    const T *__restrict__ norm_w,
+    size_t hs,
+    float eps) {
+    static_assert(sizeof(DecodeStepMeta) == 3 * sizeof(uint64_t));
+    constexpr int kBlock = 256;
+    constexpr int kWarps = kBlock / 32;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    __shared__ int64_t s_token_id;
+    __shared__ float s_warp[kWarps];
+
+    if (meta_src != nullptr) {
+        if (tid < 3) {
+            reinterpret_cast<uint64_t *>(meta_dst)[tid] =
+                reinterpret_cast<const uint64_t *>(meta_src)[tid];
+        }
+        if (tid == 0) {
+            s_token_id = meta_src->token_id;
+        }
+    } else {
+        if (tid == 0) {
+            s_token_id = meta_dst->token_id;
+        }
+    }
+    __syncthreads();
+
+    const size_t row_off = static_cast<size_t>(s_token_id) * hs;
+    const T *emb_row = in_embed + row_off;
+
+    constexpr int kVec = static_cast<int>(sizeof(uint4) / sizeof(T));
+    const uintptr_t ptr_bits =
+        reinterpret_cast<uintptr_t>(emb_row) |
+        reinterpret_cast<uintptr_t>(x_out) |
+        reinterpret_cast<uintptr_t>(x_norm_out) |
+        reinterpret_cast<uintptr_t>(norm_w);
+    const bool use_vec = ((ptr_bits & 0xFULL) == 0) && ((hs % kVec) == 0);
+
+    float sum_sq = 0.0f;
+    if (use_vec) {
+        const size_t num_packs = hs / kVec;
+        const auto *emb_packs = reinterpret_cast<const uint4 *>(emb_row);
+        const auto *w_packs = reinterpret_cast<const uint4 *>(norm_w);
+        auto *x_packs = reinterpret_cast<uint4 *>(x_out);
+        auto *norm_packs = reinterpret_cast<uint4 *>(x_norm_out);
+
+        if (num_packs <= kBlock) {
+            float vals[kVec] = {};
+            if (static_cast<size_t>(tid) < num_packs) {
+                const uint4 e_u4 = emb_packs[tid];
+                x_packs[tid] = e_u4;
+                const T *e_elems = reinterpret_cast<const T *>(&e_u4);
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    const float v = to_float(e_elems[j]);
+                    vals[j] = v;
+                    sum_sq += v * v;
+                }
+            }
+            const float total_sq = block_reduce_sum_256(sum_sq, s_warp);
+            const float inv_rms = rsqrtf(total_sq / static_cast<float>(hs) + eps);
+
+            if (static_cast<size_t>(tid) < num_packs) {
+                const uint4 w_u4 = w_packs[tid];
+                const T *w_elems = reinterpret_cast<const T *>(&w_u4);
+                uint4 out_u4;
+                T *out_elems = reinterpret_cast<T *>(&out_u4);
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    out_elems[j] = from_float<T>(vals[j] * to_float(w_elems[j]) * inv_rms);
+                }
+                norm_packs[tid] = out_u4;
+            }
+        } else {
+            for (size_t p = tid; p < num_packs; p += kBlock) {
+                const uint4 e_u4 = emb_packs[p];
+                x_packs[p] = e_u4;
+                const T *e_elems = reinterpret_cast<const T *>(&e_u4);
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    const float v = to_float(e_elems[j]);
+                    sum_sq += v * v;
+                }
+            }
+            const float total_sq = block_reduce_sum_256(sum_sq, s_warp);
+            const float inv_rms = rsqrtf(total_sq / static_cast<float>(hs) + eps);
+
+            for (size_t p = tid; p < num_packs; p += kBlock) {
+                const uint4 e_u4 = emb_packs[p];
+                const uint4 w_u4 = w_packs[p];
+                const T *e_elems = reinterpret_cast<const T *>(&e_u4);
+                const T *w_elems = reinterpret_cast<const T *>(&w_u4);
+                uint4 out_u4;
+                T *out_elems = reinterpret_cast<T *>(&out_u4);
+#pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    out_elems[j] = from_float<T>(to_float(e_elems[j]) * to_float(w_elems[j]) * inv_rms);
+                }
+                norm_packs[p] = out_u4;
+            }
+        }
+    } else {
+        for (size_t c = tid; c < hs; c += kBlock) {
+            const T val_t = emb_row[c];
+            x_out[c] = val_t;
+            const float v = to_float(val_t);
+            sum_sq += v * v;
+        }
+        const float total_sq = block_reduce_sum_256(sum_sq, s_warp);
+        const float inv_rms = rsqrtf(total_sq / static_cast<float>(hs) + eps);
+
+        for (size_t c = tid; c < hs; c += kBlock) {
+            const float v = to_float(emb_row[c]);
+            const float w = to_float(norm_w[c]);
+            x_norm_out[c] = from_float<T>(v * w * inv_rms);
+        }
+    }
+}
+
+void launch_decode_entry_embed_rms_norm(
+    DecodeStepMeta *meta_dst,
+    const DecodeStepMeta *meta_src,
+    std::byte *x_out,
+    std::byte *x_norm_out,
+    const std::byte *in_embed,
+    const std::byte *norm_w,
+    wginferDataType_t dtype,
+    size_t hs,
+    float eps,
+    cudaStream_t stream) {
+    constexpr int kBlock = 256;
+    switch (dtype) {
+    case WGINFER_DTYPE_F32:
+        decode_entry_embed_rms_norm_kernel<float><<<1, kBlock, 0, stream>>>(
+            meta_dst, meta_src, reinterpret_cast<float *>(x_out), reinterpret_cast<float *>(x_norm_out),
+            reinterpret_cast<const float *>(in_embed), reinterpret_cast<const float *>(norm_w), hs, eps);
+        break;
+    case WGINFER_DTYPE_F16:
+        decode_entry_embed_rms_norm_kernel<half><<<1, kBlock, 0, stream>>>(
+            meta_dst, meta_src, reinterpret_cast<half *>(x_out), reinterpret_cast<half *>(x_norm_out),
+            reinterpret_cast<const half *>(in_embed), reinterpret_cast<const half *>(norm_w), hs, eps);
+        break;
+    case WGINFER_DTYPE_BF16:
+        decode_entry_embed_rms_norm_kernel<__nv_bfloat16><<<1, kBlock, 0, stream>>>(
+            meta_dst, meta_src, reinterpret_cast<__nv_bfloat16 *>(x_out),
+            reinterpret_cast<__nv_bfloat16 *>(x_norm_out), reinterpret_cast<const __nv_bfloat16 *>(in_embed),
+            reinterpret_cast<const __nv_bfloat16 *>(norm_w), hs, eps);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 class CaptureGuard {
@@ -189,20 +361,16 @@ public:
 
         const auto wginfer_stream = reinterpret_cast<wginferStream_t>(_stream);
         auto launch_step = [&]() {
-            if (_use_mapped_host) {
-                load_decode_meta_kernel<<<1, 3, 0, _stream>>>(
-                    reinterpret_cast<DecodeStepMeta *>(_d_meta->data()), _h_meta_dev);
-                enqueue_decode_ops(
-                    meta, layer_types, weights, full_k_cache, full_v_cache,
-                    linear_recurrent_state, linear_qkv_history_gpu,
-                    packed_mlp_weights, packed_full_weights, packed_lin_weights, wginfer_stream);
-            } else {
+            const DecodeStepMeta *mapped_meta = _use_mapped_host ? _h_meta_dev : nullptr;
+            if (!_use_mapped_host) {
                 CUDA_CHECK(cudaMemcpyAsync(_d_meta->data(), _h_meta, sizeof(DecodeStepMeta),
                                            cudaMemcpyHostToDevice, _stream));
-                enqueue_decode_ops(
-                    meta, layer_types, weights, full_k_cache, full_v_cache,
-                    linear_recurrent_state, linear_qkv_history_gpu,
-                    packed_mlp_weights, packed_full_weights, packed_lin_weights, wginfer_stream);
+            }
+            enqueue_decode_ops(
+                meta, layer_types, weights, full_k_cache, full_v_cache,
+                linear_recurrent_state, linear_qkv_history_gpu,
+                packed_mlp_weights, packed_full_weights, packed_lin_weights, mapped_meta, wginfer_stream);
+            if (!_use_mapped_host) {
                 CUDA_CHECK(cudaMemcpyAsync(_h_token, _d_max_idx->data(), sizeof(int64_t),
                                            cudaMemcpyDeviceToHost, _stream));
             }
@@ -652,8 +820,9 @@ private:
         const std::vector<tensor_t> &packed_mlp_weights,
         const std::vector<tensor_t> &packed_full_weights,
         const std::vector<tensor_t> &packed_lin_weights,
+        const DecodeStepMeta *mapped_meta,
         wginferStream_t stream) const {
-        const auto *d_meta = reinterpret_cast<const DecodeStepMeta *>(_d_meta->data());
+        auto *d_meta = reinterpret_cast<DecodeStepMeta *>(_d_meta->data());
         const size_t key_dim = meta.linear_num_key_heads * meta.linear_key_head_dim;
         const size_t val_dim = meta.linear_num_value_heads * meta.linear_value_head_dim;
         const size_t qkv_dim = 2 * key_dim + val_dim;
@@ -663,16 +832,14 @@ private:
 
         const size_t q_dim = meta.nh * meta.dh * 2;
         const size_t kv_dim = meta.nkvh * meta.dh;
-        const size_t o_in = meta.nh * meta.dh;
         const size_t rotary_dim = static_cast<size_t>(meta.dh * meta.partial_rotary_factor) & ~1ULL;
         const float attn_scale = meta.dh == 0 ? 1.0f : std::pow(static_cast<float>(meta.dh), -0.5f);
         const size_t elem_size = _d_x->elementSize();
 
-        ops::nvidia::embedding(_d_x->data(), reinterpret_cast<const std::byte *>(&d_meta->token_id),
-                               weights.in_embed->data(), meta.dtype, 1, meta.hs, stream);
-
-        ops::nvidia::rms_norm(_d_x_norm->data(), _d_x->data(), weights.attn_norm_w[0]->data(),
-                              meta.dtype, 1, meta.hs, meta.epsilon, stream);
+        launch_decode_entry_embed_rms_norm(
+            d_meta, mapped_meta, _d_x->data(), _d_x_norm->data(),
+            weights.in_embed->data(), weights.attn_norm_w[0]->data(),
+            meta.dtype, meta.hs, meta.epsilon, reinterpret_cast<cudaStream_t>(stream));
 
         for (size_t l = 0; l < meta.nlayer; ++l) {
             if (layer_types[l] == LayerType::LinearAttention) {
@@ -701,61 +868,86 @@ private:
                     (meta.linear_conv_kernel_dim > 1 && linear_qkv_history_gpu[l])
                         ? linear_qkv_history_gpu[l]->data()
                         : nullptr;
-                nvidia::linear_attn_decode_prep(
-                    _d_lin_q->data(),
-                    _d_lin_k->data(),
-                    _d_lin_v->data(),
-                    reinterpret_cast<std::byte *>(_d_lin_g->data()),
-                    reinterpret_cast<std::byte *>(_d_lin_beta->data()),
-                    conv_state_ptr,
-                    qkv_ptr,
-                    a_ptr,
-                    b_ptr,
-                    weights.linear_attn_conv_w[l]->data(),
-                    weights.linear_attn_a_log[l]->data(),
-                    weights.linear_attn_dt_bias[l]->data(),
-                    meta.dtype,
-                    weights.linear_attn_a_log[l]->dtype(),
-                    weights.linear_attn_dt_bias[l]->dtype(),
-                    meta.linear_num_key_heads,
-                    meta.linear_num_value_heads,
-                    meta.linear_key_head_dim,
-                    meta.linear_value_head_dim,
-                    meta.linear_conv_kernel_dim,
-                    1e-6f,
-                    q_scale,
-                    stream);
-
                 std::byte *state_ptr = linear_recurrent_state[l]->data();
-                ops::nvidia::linear_attention(
-                    _d_lin_core_attn->data(),
-                    _d_lin_q->data(),
-                    _d_lin_k->data(),
-                    _d_lin_v->data(),
-                    _d_lin_g->data(),
-                    _d_lin_beta->data(),
-                    state_ptr,
-                    state_ptr,
-                    meta.dtype,
-                    WGINFER_DTYPE_F32,
-                    WGINFER_DTYPE_F32,
-                    WGINFER_DTYPE_F32,
-                    1,
-                    meta.linear_num_value_heads,
-                    meta.linear_key_head_dim,
-                    meta.linear_value_head_dim,
-                    stream);
+                if (!nvidia::try_linear_attn_decode_fused(
+                        _d_lin_gated->data(),
+                        conv_state_ptr,
+                        state_ptr,
+                        qkv_ptr,
+                        z_ptr,
+                        a_ptr,
+                        b_ptr,
+                        weights.linear_attn_conv_w[l]->data(),
+                        weights.linear_attn_a_log[l]->data(),
+                        weights.linear_attn_dt_bias[l]->data(),
+                        weights.linear_attn_norm_w[l]->data(),
+                        meta.dtype,
+                        weights.linear_attn_a_log[l]->dtype(),
+                        weights.linear_attn_dt_bias[l]->dtype(),
+                        meta.linear_num_key_heads,
+                        meta.linear_num_value_heads,
+                        meta.linear_key_head_dim,
+                        meta.linear_value_head_dim,
+                        meta.linear_conv_kernel_dim,
+                        1e-6f,
+                        q_scale,
+                        meta.epsilon,
+                        stream)) {
+                    nvidia::linear_attn_decode_prep(
+                        _d_lin_q->data(),
+                        _d_lin_k->data(),
+                        _d_lin_v->data(),
+                        reinterpret_cast<std::byte *>(_d_lin_g->data()),
+                        reinterpret_cast<std::byte *>(_d_lin_beta->data()),
+                        conv_state_ptr,
+                        qkv_ptr,
+                        a_ptr,
+                        b_ptr,
+                        weights.linear_attn_conv_w[l]->data(),
+                        weights.linear_attn_a_log[l]->data(),
+                        weights.linear_attn_dt_bias[l]->data(),
+                        meta.dtype,
+                        weights.linear_attn_a_log[l]->dtype(),
+                        weights.linear_attn_dt_bias[l]->dtype(),
+                        meta.linear_num_key_heads,
+                        meta.linear_num_value_heads,
+                        meta.linear_key_head_dim,
+                        meta.linear_value_head_dim,
+                        meta.linear_conv_kernel_dim,
+                        1e-6f,
+                        q_scale,
+                        stream);
 
-                ops::nvidia::gated_rms_norm(
-                    _d_lin_gated->data(),
-                    _d_lin_core_attn->data(),
-                    z_ptr,
-                    weights.linear_attn_norm_w[l]->data(),
-                    meta.dtype,
-                    meta.linear_num_value_heads,
-                    meta.linear_value_head_dim,
-                    meta.epsilon,
-                    stream);
+                    ops::nvidia::linear_attention(
+                        _d_lin_core_attn->data(),
+                        _d_lin_q->data(),
+                        _d_lin_k->data(),
+                        _d_lin_v->data(),
+                        _d_lin_g->data(),
+                        _d_lin_beta->data(),
+                        state_ptr,
+                        state_ptr,
+                        meta.dtype,
+                        WGINFER_DTYPE_F32,
+                        WGINFER_DTYPE_F32,
+                        WGINFER_DTYPE_F32,
+                        1,
+                        meta.linear_num_value_heads,
+                        meta.linear_key_head_dim,
+                        meta.linear_value_head_dim,
+                        stream);
+
+                    ops::nvidia::gated_rms_norm(
+                        _d_lin_gated->data(),
+                        _d_lin_core_attn->data(),
+                        z_ptr,
+                        weights.linear_attn_norm_w[l]->data(),
+                        meta.dtype,
+                        meta.linear_num_value_heads,
+                        meta.linear_value_head_dim,
+                        meta.epsilon,
+                        stream);
+                }
 
                 ops::linear(_d_attn_proj, _d_lin_gated_flat, weights.linear_attn_o_w[l], nullptr, stream);
             } else {
@@ -797,7 +989,7 @@ private:
                     stream);
 
                 ops::nvidia::contiguous_decode_attention_device(
-                    _d_full_attn_out->data(),
+                    _d_full_gated->data(),
                     _d_full_q_rope->data(),
                     full_k_cache[l]->data(),
                     full_v_cache[l]->data(),
@@ -810,16 +1002,8 @@ private:
                     &d_meta->total_len,
                     attn_scale,
                     _max_decode_splits,
-                    stream);
-
-                ops::nvidia::mul_sigmoid(
-                    _d_full_gated->data(),
-                    _d_full_attn_out_flat->data(),
-                    _d_full_gate->data(),
-                    meta.dtype,
-                    1,
-                    o_in,
-                    stream);
+                    stream,
+                    _d_full_gate->data());
 
                 ops::linear(_d_attn_proj, _d_full_gated, weights.full_attn_o_w[l], nullptr, stream);
             }

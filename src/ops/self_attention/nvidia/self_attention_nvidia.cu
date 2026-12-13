@@ -1082,7 +1082,7 @@ constexpr int merge_threads = 256;
 
 template <typename T>
 __global__ void merge_decode_attention_device(T *out, const float *partials, const size_t *total_len_ptr,
-                                              size_t max_splits, size_t dv) {
+                                              size_t max_splits, size_t dv, const T *gate = nullptr) {
     const size_t total_len = *total_len_ptr;
     if (total_len == 0) return;
     const size_t total_tiles = CEIL(total_len, static_cast<size_t>(decode_keys_per_tile));
@@ -1099,7 +1099,13 @@ __global__ void merge_decode_attention_device(T *out, const float *partials, con
     if (active_splits == 1) {
         if (warp == 0 && col < dv) {
             const float sum = stats_head[1];
-            out[head * dv + col] = from_float<T>(sum > 0.0f ? first_v[col] / sum : 0.0f);
+            float out_val = sum > 0.0f ? first_v[col] / sum : 0.0f;
+            if (gate != nullptr) {
+                out_val = to_float(from_float<T>(out_val));
+                const float g = to_float(gate[head * dv + col]);
+                out_val = out_val / (1.0f + expf(-g));
+            }
+            out[head * dv + col] = from_float<T>(out_val);
         }
         return;
     }
@@ -1170,7 +1176,13 @@ __global__ void merge_decode_attention_device(T *out, const float *partials, con
             total += col_acc[w][lane];
         }
         const float gsum = shared_sum;
-        out[head * dv + col] = from_float<T>(gsum > 0.0f ? total / gsum : 0.0f);
+        float out_val = gsum > 0.0f ? total / gsum : 0.0f;
+        if (gate != nullptr) {
+            out_val = to_float(from_float<T>(out_val));
+            const float g = to_float(gate[head * dv + col]);
+            out_val = out_val / (1.0f + expf(-g));
+        }
+        out[head * dv + col] = from_float<T>(out_val);
     }
 }
 
@@ -1542,7 +1554,8 @@ void paged_decode_attention_device(
 void contiguous_decode_attention_device(
     std::byte *attn_val, const std::byte *q, const std::byte *k_cache, const std::byte *v_cache,
     float *partials, wginferDataType_t type, size_t nhead, size_t nkvhead, size_t d, size_t dv,
-    const size_t *total_len_ptr, float scale, size_t max_splits, wginferStream_t stream) {
+    const size_t *total_len_ptr, float scale, size_t max_splits, wginferStream_t stream,
+    const std::byte *gate) {
     CHECK_ARGUMENT(max_splits > 0 && max_splits <= 128,
                    "contiguous_decode_attention_device: max_splits must be in [1, 128]");
     if (nhead == 0 || nkvhead == 0 || d == 0 || dv == 0) {
@@ -1579,7 +1592,8 @@ void contiguous_decode_attention_device(
         CUDA_CHECK(cudaGetLastError());
         merge_decode_attention_device<T><<<dim3(nhead, CEIL(dv, static_cast<size_t>(32))),
                                            merge_threads, 0, cuda_stream>>>(
-            reinterpret_cast<T *>(attn_val), partials, total_len_ptr, max_splits, dv);
+            reinterpret_cast<T *>(attn_val), partials, total_len_ptr, max_splits, dv,
+            reinterpret_cast<const T *>(gate));
     };
     switch (type) {
     case WGINFER_DTYPE_F32: launch(static_cast<float *>(nullptr)); break;
