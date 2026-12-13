@@ -29,5 +29,10 @@ void paged_decode_attention_device(
     const size_t *total_len_ptr, float scale, const int32_t *page_ids, size_t page_size,
     size_t max_splits, wginferStream_t stream = nullptr);
 
+void contiguous_decode_attention_device(
+    std::byte *attn_val, const std::byte *q, const std::byte *k_cache, const std::byte *v_cache,
+    float *partials, wginferDataType_t type, size_t nhead, size_t nkvhead, size_t d, size_t dv,
+    const size_t *total_len_ptr, float scale, size_t max_splits, wginferStream_t stream = nullptr);
+
 } // namespace wginfer::ops::nvidia
 

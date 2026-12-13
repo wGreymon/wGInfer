@@ -456,8 +456,183 @@ __device__ __forceinline__ void stage_paged_rows_async(
 #endif
 }
 
+template <int Threads, typename T>
+__device__ __forceinline__ void stage_contiguous_rows_async(T *tile, const T *src, int width, int count,
+                                                            int capacity, size_t first_key, size_t kv_heads,
+                                                            size_t kv_head) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int elements = sizeof(uint4) / sizeof(T);
+    const int vectors = width / elements;
+    const int stride = width + wginfer::ops::nvidia::attention::row_padding;
+    for (int i = threadIdx.x; i < capacity * vectors; i += Threads) {
+        const int row = i / vectors;
+        const int col = (i % vectors) * elements;
+        T *dst = tile + row * stride + col;
+        if (row < count) {
+            const size_t index = (first_key + row) * kv_heads + kv_head;
+            wginfer::ops::nvidia::attention::cp_async_16(dst, src + index * width + col);
+        } else {
+            *reinterpret_cast<uint4 *>(dst) = uint4{};
+        }
+    }
+#endif
+}
+
+// Single-tile Tensor Core decode attention for eager mode at head_dim=256 (register output accumulation).
+template <typename T, bool PAGED>
+__global__ void tensor_decode_attention_256_eager(float *partials, const T *q, const T *k, const T *v,
+                                                  size_t kv_heads, size_t heads_per_kv, size_t total_len,
+                                                  float scale, const int32_t *page_ids, size_t page_size) {
+#if __CUDA_ARCH__ >= 800
+    namespace tile_ops = wginfer::ops::nvidia::attention;
+    constexpr int WIDTH = 256;
+    constexpr int keys = decode_keys_per_tile;
+    constexpr int stride = WIDTH + tile_ops::row_padding;
+    constexpr int lanes = decode_threads / mma_heads;
+    constexpr int warp_cols = WIDTH / 4;
+    constexpr int ntiles = warp_cols / 8;
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float exp2_scale = scale * kLog2E;
+
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int r0 = lane / 4;
+    const int r1 = r0 + 8;
+    const int pair_col = (lane % 4) * 2;
+    const int head = tid / lanes;
+    const int lane8 = tid % lanes;
+    const size_t tile = blockIdx.x;
+    const size_t kv_head = blockIdx.y;
+    const size_t head_offset = blockIdx.z * mma_heads;
+    const size_t first_head = kv_head * heads_per_kv + head_offset;
+    const int heads = static_cast<int>(min(heads_per_kv - head_offset, static_cast<size_t>(mma_heads)));
+    const size_t first_key = tile * keys;
+    const int count = static_cast<int>(min(total_len - first_key, static_cast<size_t>(keys)));
+
+    __shared__ __align__(16) T query[mma_heads * stride];
+    __shared__ __align__(16) T kv[keys * stride];
+    __shared__ __align__(16) T weights[mma_heads * keys];
+    __shared__ __align__(16) float scores_smem[mma_heads * keys];
+
+    tile_ops::stage_rows<decode_threads>(query, q, WIDTH, heads, mma_heads, nullptr, first_head);
+    int32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    const bool fast_page16 = PAGED && (page_size == 16);
+    if constexpr (PAGED) {
+        if (fast_page16) {
+            const size_t base_page = tile * 4;
+            p0 = page_ids[base_page];
+            p1 = count > 16 ? page_ids[base_page + 1] : 0;
+            p2 = count > 32 ? page_ids[base_page + 2] : 0;
+            p3 = count > 48 ? page_ids[base_page + 3] : 0;
+            stage_paged16_async<decode_threads>(kv, k, WIDTH, count, keys, kv_heads, kv_head, p0, p1, p2, p3);
+        } else {
+            stage_paged_rows_async<decode_threads>(kv, k, WIDTH, count, keys, first_key, kv_heads, kv_head,
+                                                   page_ids, page_size);
+        }
+    } else {
+        stage_contiguous_rows_async<decode_threads>(kv, k, WIDTH, count, keys, first_key, kv_heads, kv_head);
+    }
+    tile_ops::cp_async_commit();
+    tile_ops::cp_async_wait<0>();
+    __syncthreads();
+
+    float dot[2][4] = {};
+#pragma unroll
+    for (int depth = 0; depth < WIDTH; depth += 16) {
+        const uint4 a = tile_ops::load_a_fragment(query + (lane % 16) * stride + depth + (lane / 16) * 8);
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const uint2 b = tile_ops::load_b_fragment<false>(
+                kv + (warp * 16 + nt * 8 + (lane % 8)) * stride + depth + ((lane / 8) % 2) * 8);
+            tile_ops::mma_tile<T>(dot[nt], a, b);
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int col = warp * 16 + nt * 8 + pair_col;
+        scores_smem[r0 * keys + col] = dot[nt][0];
+        scores_smem[r0 * keys + col + 1] = dot[nt][1];
+        scores_smem[r1 * keys + col] = dot[nt][2];
+        scores_smem[r1 * keys + col + 1] = dot[nt][3];
+    }
+    __syncthreads();
+
+    if constexpr (PAGED) {
+        if (fast_page16) {
+            stage_paged16_async<decode_threads>(kv, v, WIDTH, count, keys, kv_heads, kv_head, p0, p1, p2, p3);
+        } else {
+            stage_paged_rows_async<decode_threads>(kv, v, WIDTH, count, keys, first_key, kv_heads, kv_head,
+                                                   page_ids, page_size);
+        }
+    } else {
+        stage_contiguous_rows_async<decode_threads>(kv, v, WIDTH, count, keys, first_key, kv_heads, kv_head);
+    }
+    tile_ops::cp_async_commit();
+
+    float s[keys / lanes];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < keys / lanes; ++i) {
+        const int col = i * lanes + lane8;
+        s[i] = col < count ? scores_smem[head * keys + col] * exp2_scale : -INFINITY;
+        maximum = fmaxf(maximum, s[i]);
+    }
+    for (int delta = lanes / 2; delta > 0; delta /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta, lanes));
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < keys / lanes; ++i) {
+        const float w = isfinite(maximum) ? exp2f(s[i] - maximum) : 0.0f;
+        weights[head * keys + i * lanes + lane8] = from_float<T>(w);
+        sum += w;
+    }
+    for (int delta = lanes / 2; delta > 0; delta /= 2) {
+        sum += __shfl_xor_sync(0xffffffff, sum, delta, lanes);
+    }
+
+    tile_ops::cp_async_wait<0>();
+    __syncthreads();
+
+    float out_acc[ntiles][4] = {};
+#pragma unroll
+    for (int key = 0; key < keys; key += 16) {
+        const uint4 p = tile_ops::load_a_fragment(weights + (lane % 16) * keys + key + (lane / 16) * 8);
+#pragma unroll
+        for (int t = 0; t < ntiles; ++t) {
+            const uint2 b = tile_ops::load_b_fragment<true>(
+                kv + (key + (lane % 16)) * stride + warp * warp_cols + t * 8);
+            tile_ops::mma_tile<T>(out_acc[t], p, b);
+        }
+    }
+
+    const size_t total_heads = kv_heads * heads_per_kv;
+    if (r0 < heads) {
+        float *p0_dst = partials + ((first_head + r0) * gridDim.x + tile) * WIDTH + warp * warp_cols + pair_col;
+#pragma unroll
+        for (int t = 0; t < ntiles; ++t) {
+            *reinterpret_cast<float2 *>(p0_dst + t * 8) = make_float2(out_acc[t][0], out_acc[t][1]);
+        }
+    }
+    if (r1 < heads) {
+        float *p1_dst = partials + ((first_head + r1) * gridDim.x + tile) * WIDTH + warp * warp_cols + pair_col;
+#pragma unroll
+        for (int t = 0; t < ntiles; ++t) {
+            *reinterpret_cast<float2 *>(p1_dst + t * 8) = make_float2(out_acc[t][2], out_acc[t][3]);
+        }
+    }
+    if (head < heads && lane8 == 0) {
+        float *stats = partials + total_heads * gridDim.x * WIDTH + ((first_head + head) * gridDim.x + tile) * 2;
+        stats[0] = isfinite(maximum) ? maximum * kLn2 : -INFINITY;
+        stats[1] = sum;
+    }
+#endif
+}
+
 // Multi-tile Tensor Core decode attention for CUDA Graph (device-side total_len).
-template <typename T, int WIDTH>
+template <typename T, int WIDTH, bool PAGED = true>
 __global__ void tensor_decode_attention_splits(float *partials, const T *q, const T *k, const T *v,
                                                size_t kv_heads, size_t heads_per_kv, const size_t *total_len_ptr,
                                                float scale, const int32_t *page_ids, size_t page_size) {
@@ -509,21 +684,25 @@ __global__ void tensor_decode_attention_splits(float *partials, const T *q, cons
     float running_max = -INFINITY;
     float running_sum = 0.0f;
 
-    const bool fast_page16 = (page_size == 16);
+    const bool fast_page16 = PAGED && (page_size == 16);
     for (size_t tile = tile_begin; tile < tile_end; ++tile) {
         const size_t first_key = tile * keys;
         const int count = static_cast<int>(min(total_len - first_key, static_cast<size_t>(keys)));
         int32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-        if (fast_page16) {
-            const size_t base_page = tile * 4;
-            p0 = page_ids[base_page];
-            p1 = count > 16 ? page_ids[base_page + 1] : 0;
-            p2 = count > 32 ? page_ids[base_page + 2] : 0;
-            p3 = count > 48 ? page_ids[base_page + 3] : 0;
-            stage_paged16_async<decode_threads>(kv, k, WIDTH, count, keys, kv_heads, kv_head, p0, p1, p2, p3);
+        if constexpr (PAGED) {
+            if (fast_page16) {
+                const size_t base_page = tile * 4;
+                p0 = page_ids[base_page];
+                p1 = count > 16 ? page_ids[base_page + 1] : 0;
+                p2 = count > 32 ? page_ids[base_page + 2] : 0;
+                p3 = count > 48 ? page_ids[base_page + 3] : 0;
+                stage_paged16_async<decode_threads>(kv, k, WIDTH, count, keys, kv_heads, kv_head, p0, p1, p2, p3);
+            } else {
+                stage_paged_rows_async<decode_threads>(kv, k, WIDTH, count, keys, first_key, kv_heads, kv_head,
+                                                       page_ids, page_size);
+            }
         } else {
-            stage_paged_rows_async<decode_threads>(kv, k, WIDTH, count, keys, first_key, kv_heads, kv_head,
-                                                   page_ids, page_size);
+            stage_contiguous_rows_async<decode_threads>(kv, k, WIDTH, count, keys, first_key, kv_heads, kv_head);
         }
         tile_ops::cp_async_commit();
         tile_ops::cp_async_wait<0>();
@@ -550,11 +729,15 @@ __global__ void tensor_decode_attention_splits(float *partials, const T *q, cons
         }
         __syncthreads();
 
-        if (fast_page16) {
-            stage_paged16_async<decode_threads>(kv, v, WIDTH, count, keys, kv_heads, kv_head, p0, p1, p2, p3);
+        if constexpr (PAGED) {
+            if (fast_page16) {
+                stage_paged16_async<decode_threads>(kv, v, WIDTH, count, keys, kv_heads, kv_head, p0, p1, p2, p3);
+            } else {
+                stage_paged_rows_async<decode_threads>(kv, v, WIDTH, count, keys, first_key, kv_heads, kv_head,
+                                                       page_ids, page_size);
+            }
         } else {
-            stage_paged_rows_async<decode_threads>(kv, v, WIDTH, count, keys, first_key, kv_heads, kv_head,
-                                                   page_ids, page_size);
+            stage_contiguous_rows_async<decode_threads>(kv, v, WIDTH, count, keys, first_key, kv_heads, kv_head);
         }
         tile_ops::cp_async_commit();
 
@@ -637,7 +820,7 @@ __global__ void tensor_decode_attention_splits(float *partials, const T *q, cons
 #endif
 }
 
-template <typename T>
+template <typename T, bool PAGED = true>
 __global__ void decode_attention_splits(float *partials, const T *q, const T *k, const T *v,
                                         size_t kv_heads, size_t d, size_t dv, const size_t *total_len_ptr,
                                         float scale, const int32_t *page_ids, size_t page_size) {
@@ -672,7 +855,7 @@ __global__ void decode_attention_splits(float *partials, const T *q, const T *k,
         const size_t first = tile * decode_keys_per_tile;
         const int count = static_cast<int>(min(total_len - first, static_cast<size_t>(decode_keys_per_tile)));
         if (tid < count) {
-            rows[tid] = physical_row<true>(first + tid, page_ids, page_size) * kv_heads + kv_head;
+            rows[tid] = physical_row<PAGED>(first + tid, page_ids, page_size) * kv_heads + kv_head;
         }
         __syncthreads();
         for (int key = warp; key < count; key += decode_threads / 32) {
@@ -1207,6 +1390,22 @@ static void launch_flash_attention(std::byte *attn_val,
                 kernel<<<grid, decode_threads>>>(partials, query, keys, values, nkvhead, heads_per_kv,
                                                  total_len, scale, page_ids, page_size);
             }
+        } else if (nhead > nkvhead && d == 256 && dv == 256 &&
+                   (addresses | reinterpret_cast<uintptr_t>(v)) % alignof(uint4) == 0) {
+            const size_t heads_per_kv = nhead / nkvhead;
+            bool use_mma = false;
+            if constexpr (!std::is_same_v<T, float>) {
+                use_mma = heads_per_kv >= 4 && attention::has_tensor_cores();
+                if (use_mma) {
+                    const dim3 grid(tiles, nkvhead, CEIL(heads_per_kv, mma_heads));
+                    tensor_decode_attention_256_eager<T, PAGED><<<grid, decode_threads>>>(
+                        partials, query, keys, values, nkvhead, heads_per_kv, total_len, scale, page_ids, page_size);
+                }
+            }
+            if (!use_mma) {
+                decode_attention_tiles<T, PAGED><<<dim3(tiles, nhead), decode_threads>>>(
+                    partials, query, keys, values, nkvhead, d, dv, total_len, scale, page_ids, page_size);
+            }
         } else {
             decode_attention_tiles<T, PAGED><<<dim3(tiles, nhead), decode_threads>>>(
                 partials, query, keys, values, nkvhead, d, dv, total_len, scale, page_ids, page_size);
@@ -1325,6 +1524,57 @@ void paged_decode_attention_device(
             const size_t smem_bytes = dv * sizeof(float);
             decode_attention_splits<T><<<dim3(max_splits, nhead), decode_threads, smem_bytes, cuda_stream>>>(
                 partials, query, keys, values, nkvhead, d, dv, total_len_ptr, scale, page_ids, page_size);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        merge_decode_attention_device<T><<<dim3(nhead, CEIL(dv, static_cast<size_t>(32))),
+                                           merge_threads, 0, cuda_stream>>>(
+            reinterpret_cast<T *>(attn_val), partials, total_len_ptr, max_splits, dv);
+    };
+    switch (type) {
+    case WGINFER_DTYPE_F32: launch(static_cast<float *>(nullptr)); break;
+    case WGINFER_DTYPE_F16: launch(static_cast<half *>(nullptr)); break;
+    case WGINFER_DTYPE_BF16: launch(static_cast<__nv_bfloat16 *>(nullptr)); break;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void contiguous_decode_attention_device(
+    std::byte *attn_val, const std::byte *q, const std::byte *k_cache, const std::byte *v_cache,
+    float *partials, wginferDataType_t type, size_t nhead, size_t nkvhead, size_t d, size_t dv,
+    const size_t *total_len_ptr, float scale, size_t max_splits, wginferStream_t stream) {
+    CHECK_ARGUMENT(max_splits > 0 && max_splits <= 128,
+                   "contiguous_decode_attention_device: max_splits must be in [1, 128]");
+    if (nhead == 0 || nkvhead == 0 || d == 0 || dv == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto launch = [&](auto *typed) {
+        using T = std::remove_pointer_t<decltype(typed)>;
+        const T *query = reinterpret_cast<const T *>(q);
+        const T *keys = reinterpret_cast<const T *>(k_cache);
+        const T *values = reinterpret_cast<const T *>(v_cache);
+        const auto addresses =
+            reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k_cache) |
+            reinterpret_cast<uintptr_t>(v_cache);
+        bool launched_mma = false;
+        if constexpr (!std::is_same_v<T, float>) {
+            const size_t heads_per_kv = nhead / nkvhead;
+            if (nhead > nkvhead && heads_per_kv >= 4 && d == dv && (d == 64 || d == 128 || d == 256) &&
+                addresses % alignof(uint4) == 0 && attention::has_tensor_cores()) {
+                const dim3 grid(nkvhead, max_splits, CEIL(heads_per_kv, mma_heads));
+                auto kernel = d == 64 ? tensor_decode_attention_splits<T, 64, false>
+                            : (d == 128 ? tensor_decode_attention_splits<T, 128, false>
+                                        : tensor_decode_attention_splits<T, 256, false>);
+                kernel<<<grid, decode_threads, 0, cuda_stream>>>(
+                    partials, query, keys, values, nkvhead, heads_per_kv, total_len_ptr, scale, nullptr, 0);
+                launched_mma = true;
+            }
+        }
+        if (!launched_mma) {
+            const size_t smem_bytes = dv * sizeof(float);
+            decode_attention_splits<T, false><<<dim3(max_splits, nhead), decode_threads, smem_bytes, cuda_stream>>>(
+                partials, query, keys, values, nkvhead, d, dv, total_len_ptr, scale, nullptr, 0);
         }
         CUDA_CHECK(cudaGetLastError());
         merge_decode_attention_device<T><<<dim3(nhead, CEIL(dv, static_cast<size_t>(32))),

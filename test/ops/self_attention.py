@@ -164,6 +164,12 @@ if __name__ == "__main__":
         testShapes.append((9, 19, 4, 2, 129, 11))
         # One extra value column takes the 16-by-16 tile across the 48 KiB limit.
         testShapes.extend([(17, 33, 4, 2, 128, 246), (17, 33, 4, 2, 128, 247)])
+        # Qwen3.5 full-attention shapes (d=256, nhead=8, nkvhead=2): decode & prefill tensor paths.
+        testShapes.extend([
+            (1, 513, 8, 2, 256, 256),
+            (65, 65, 8, 2, 256, 256),
+            (260, 300, 8, 2, 256, 256),
+        ])
     allDtypePrec = [
         # type, atol, rtol
         ("f32", 1e-5, 1e-5),
@@ -190,7 +196,7 @@ if __name__ == "__main__":
             test_cuda_causal_boundary(12, 19, dtype_name)
             test_cuda_causal_boundary(21, 9, dtype_name)
             if dtype_name in ("f16", "bf16"):
-                for key_dim, value_dim in ((32, 48), (64, 64), (128, 128)):
+                for key_dim, value_dim in ((32, 48), (64, 64), (128, 128), (256, 256)):
                     test_cuda_prefill_causal_boundary(dtype_name, key_dim, value_dim)
         if any(dtype_name == "f32" for dtype_name, _, _ in testDtypePrec):
             test_cuda_softmax_groups()
