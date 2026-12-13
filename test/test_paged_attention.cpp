@@ -128,5 +128,7 @@ int main() {
         // Long prefill with cached history, a partial query tile and unequal K/V widths.
         checkAttention<fp16_t>(device, WGINFER_DTYPE_F16, 5e-4, 2, 2, 32, 48, 65, 257);
         checkAttention<bf16_t>(device, WGINFER_DTYPE_BF16, 4e-3, 4, 2, 64, 32, 64, 257);
+        // Equal-width prefill shares scattered KV tiles across warps with different causal limits.
+        checkAttention<bf16_t>(device, WGINFER_DTYPE_BF16, 4e-3, 6, 2, 64, 64, 67, 257);
     }
 }

@@ -163,6 +163,239 @@ __global__ void prefill_attention_kernel(T *out, const T *q, const T *k, const T
 #endif
 }
 
+constexpr int warp_query_rows = 16;
+constexpr int block_query_rows = (block_threads / 32) * warp_query_rows;
+
+#if __CUDA_ARCH__ >= 800
+constexpr int warp_tile_keys = 32;
+
+// A lane owns two adjacent columns in each of two rows of an m16n8 accumulator.
+// The corresponding m16k16 A fragment packs those pairs from two adjacent n8 tiles.
+template <typename T>
+__device__ __forceinline__ uint32_t pack_weights(float first, float second) {
+    uint32_t result;
+    if constexpr (std::is_same_v<T, half>) {
+        asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(result) : "f"(first), "f"(second));
+    } else {
+        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(result) : "f"(first), "f"(second));
+    }
+    return result;
+}
+
+template <typename T>
+__device__ __forceinline__ void mma_tile(float (&sum)[4], uint4 a, uint2 b) {
+    if constexpr (std::is_same_v<T, half>) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+    } else {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+    }
+}
+
+template <bool TRANSPOSE, typename T>
+__device__ __forceinline__ uint2 load_b_fragment(const T *row) {
+    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(row));
+    uint2 result;
+    if constexpr (TRANSPOSE) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+            : "=r"(result.x), "=r"(result.y) : "r"(address) : "memory");
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+            : "=r"(result.x), "=r"(result.y) : "r"(address) : "memory");
+    }
+    return result;
+}
+
+// Each four-lane subgroup reduces one query row and rescales its preceding KV tiles.
+__device__ __forceinline__ float warp_row_weights(float scores[][4], int element, int pair_col, int visible,
+                                                   float exp2_scale, float &maximum, float &denominator) {
+    float next = maximum;
+#pragma unroll
+    for (int tile = 0; tile < warp_tile_keys / 8; ++tile) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float &score = scores[tile][element + c];
+            score = tile * 8 + pair_col + c < visible ? score * exp2_scale : -INFINITY;
+            next = fmaxf(next, score);
+        }
+    }
+    next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, 1, 4));
+    next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, 2, 4));
+    const float factor = isfinite(next) ? exp2f(maximum - next) : 0.0f;
+    maximum = next;
+    float sum = 0.0f;
+#pragma unroll
+    for (int tile = 0; tile < warp_tile_keys / 8; ++tile) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float &weight = scores[tile][element + c];
+            weight = isfinite(next) ? exp2f(weight - next) : 0.0f;
+            sum += weight;
+        }
+    }
+    sum += __shfl_xor_sync(0xffffffff, sum, 1, 4);
+    sum += __shfl_xor_sync(0xffffffff, sum, 2, 4);
+    denominator = denominator * factor + sum;
+    return factor;
+}
+#endif
+
+// Four warps share staged K/V rows. Each warp owns its queries, softmax and output
+// fragments for the entire KV traversal, with no cross-warp reduction.
+template <typename T, int WIDTH>
+__global__ void prefill_query_tiles(T *out, const T *q, const T *k, const T *v,
+                                    size_t queries, size_t heads, size_t kv_heads, size_t keys,
+                                    float scale, const int32_t *pages, size_t page_size) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int stride = WIDTH + skew;
+    constexpr int packs = WIDTH / (sizeof(uint4) / sizeof(T));
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = lane / 4;
+    const int pair_col = (lane % 4) * 2;
+    const size_t block_start = static_cast<size_t>(blockIdx.x) * block_query_rows;
+    const size_t warp_start = block_start + warp * warp_query_rows;
+    const size_t head = blockIdx.y;
+    const size_t kv_head = head / (heads / kv_heads);
+    const size_t history = keys - queries;
+    const size_t limit = history + min(queries, block_start + block_query_rows);
+    const float exp2_scale = scale * 1.4426950408889634f;
+    __shared__ __align__(16) T key_tile[warp_tile_keys][stride];
+    __shared__ __align__(16) T value_tile[warp_tile_keys][stride];
+    __shared__ size_t physical_rows[warp_tile_keys];
+    __shared__ float diagonal_weights[block_query_rows][warp_tile_keys];
+
+    uint4 query[WIDTH / 16] = {};
+#pragma unroll
+    for (int depth = 0; depth < WIDTH / 16; ++depth) {
+        const size_t first = warp_start + row;
+        const int col = depth * 16 + pair_col;
+        if (first < queries) {
+            const T *src = q + (first * heads + head) * WIDTH + col;
+            query[depth].x = *reinterpret_cast<const uint32_t *>(src);
+            query[depth].z = *reinterpret_cast<const uint32_t *>(src + 8);
+        }
+        if (first + 8 < queries) {
+            const T *src = q + ((first + 8) * heads + head) * WIDTH + col;
+            query[depth].y = *reinterpret_cast<const uint32_t *>(src);
+            query[depth].w = *reinterpret_cast<const uint32_t *>(src + 8);
+        }
+    }
+    float numerator[WIDTH / 8][4] = {};
+    float maximum[2] = {-INFINITY, -INFINITY};
+    float denominator[2] = {};
+    for (size_t start = 0; start < limit; start += warp_tile_keys) {
+        const int count = static_cast<int>(min(limit - start, static_cast<size_t>(warp_tile_keys)));
+        if (pages) {
+            if (threadIdx.x < count) {
+                const size_t logical = start + threadIdx.x;
+                physical_rows[threadIdx.x] = static_cast<size_t>(pages[logical / page_size]) * page_size
+                                           + logical % page_size;
+            }
+            __syncthreads();
+        }
+        for (int i = threadIdx.x; i < warp_tile_keys * packs; i += block_threads) {
+            const int key = i / packs;
+            const int col = (i % packs) * (WIDTH / packs);
+            uint4 k_pack{}, v_pack{};
+            if (key < count) {
+                const size_t physical = pages ? physical_rows[key] : start + key;
+                const size_t offset = (physical * kv_heads + kv_head) * WIDTH + col;
+                k_pack = *reinterpret_cast<const uint4 *>(k + offset);
+                v_pack = *reinterpret_cast<const uint4 *>(v + offset);
+            }
+            *reinterpret_cast<uint4 *>(&key_tile[key][col]) = k_pack;
+            *reinterpret_cast<uint4 *>(&value_tile[key][col]) = v_pack;
+        }
+        __syncthreads();
+        if (warp_start < queries && start < history + warp_start + warp_query_rows) {
+            float scores[warp_tile_keys / 8][4] = {};
+#pragma unroll
+            for (int depth = 0; depth < WIDTH / 16; ++depth) {
+#pragma unroll
+                for (int tile = 0; tile < warp_tile_keys / 8; ++tile) {
+                    const auto b = load_b_fragment<false>(&key_tile[tile * 8 + lane % 8][depth * 16 + (lane / 8 % 2) * 8]);
+                    mma_tile<T>(scores[tile], query[depth], b);
+                }
+            }
+            int visible[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const size_t end = history + warp_start + row + r * 8 + 1;
+                visible[r] = end > start ? static_cast<int>(min(end - start, static_cast<size_t>(count))) : 0;
+                const float factor = warp_row_weights(scores, r * 2, pair_col, visible[r], exp2_scale,
+                                                       maximum[r], denominator[r]);
+#pragma unroll
+                for (int tile = 0; tile < WIDTH / 8; ++tile) {
+                    numerator[tile][r * 2] *= factor;
+                    numerator[tile][r * 2 + 1] *= factor;
+                }
+            }
+            if (start + count <= history + warp_start + 1) {
+#pragma unroll
+                for (int key = 0; key < warp_tile_keys; key += 16) {
+                    const auto &lo = scores[key / 8];
+                    const auto &hi = scores[key / 8 + 1];
+                    const uint4 p = make_uint4(pack_weights<T>(lo[0], lo[1]), pack_weights<T>(lo[2], lo[3]),
+                                               pack_weights<T>(hi[0], hi[1]), pack_weights<T>(hi[2], hi[3]));
+#pragma unroll
+                    for (int tile = 0; tile < WIDTH / 8; ++tile) {
+                        const auto b = load_b_fragment<true>(&value_tile[key + lane % 16][tile * 8]);
+                        mma_tile<T>(numerator[tile], p, b);
+                    }
+                }
+            } else {
+                // A zero weight times a masked NaN or infinity would poison earlier queries.
+                // This warp's diagonal tile visits only the visible prefix of each row.
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    auto *weights = diagonal_weights[warp * warp_query_rows + row + r * 8];
+#pragma unroll
+                    for (int tile = 0; tile < warp_tile_keys / 8; ++tile) {
+                        weights[tile * 8 + pair_col] = scores[tile][r * 2];
+                        weights[tile * 8 + pair_col + 1] = scores[tile][r * 2 + 1];
+                    }
+                }
+                __syncwarp();
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const auto *weights = diagonal_weights[warp * warp_query_rows + row + r * 8];
+                    for (int key = 0; key < visible[r]; ++key) {
+                        const float weight = weights[key];
+#pragma unroll
+                        for (int tile = 0; tile < WIDTH / 8; ++tile) {
+                            const int col = tile * 8 + pair_col;
+                            numerator[tile][r * 2] += weight * to_float(value_tile[key][col]);
+                            numerator[tile][r * 2 + 1] += weight * to_float(value_tile[key][col + 1]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const size_t logical = warp_start + row + r * 8;
+        if (logical < queries) {
+            T *dst = out + (logical * heads + head) * WIDTH + pair_col;
+            const bool valid = denominator[r] > 0.0f;
+            const float inverse = valid ? 1.0f / denominator[r] : 0.0f;
+#pragma unroll
+            for (int tile = 0; tile < WIDTH / 8; ++tile) {
+                dst[tile * 8] = from_float<T>(valid ? numerator[tile][r * 2] * inverse : 0.0f);
+                dst[tile * 8 + 1] = from_float<T>(valid ? numerator[tile][r * 2 + 1] * inverse : 0.0f);
+            }
+        }
+    }
+#endif
+}
+
 bool has_tensor_prefill() {
     const int device = core::context().runtime().deviceId();
     static thread_local int last_device = -1;
@@ -196,6 +429,14 @@ bool try_prefill_attention(std::byte *out, const std::byte *q, const std::byte *
     const dim3 grid(CEIL(queries, static_cast<size_t>(query_rows)), heads);
     auto launch = [&](auto *typed) {
         using T = std::remove_pointer_t<decltype(typed)>;
+        if (d == dv && (d == 64 || d == 128)) {
+            const dim3 blocks(CEIL(queries, static_cast<size_t>(block_query_rows)), heads);
+            auto kernel = d == 64 ? prefill_query_tiles<T, 64> : prefill_query_tiles<T, 128>;
+            kernel<<<blocks, block_threads>>>(reinterpret_cast<T *>(out), reinterpret_cast<const T *>(q),
+                reinterpret_cast<const T *>(k), reinterpret_cast<const T *>(v), queries, heads, kv_heads,
+                keys, scale, pages, page_size);
+            return;
+        }
         prefill_attention_kernel<<<grid, block_threads, shared>>>(reinterpret_cast<T *>(out), reinterpret_cast<const T *>(q),
             reinterpret_cast<const T *>(k), reinterpret_cast<const T *>(v), queries, heads, kv_heads,
             static_cast<int>(d), static_cast<int>(dv), keys, scale, pages, page_size);
