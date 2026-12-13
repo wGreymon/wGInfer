@@ -47,4 +47,39 @@ void swiglu(tensor_t out, tensor_t gate, tensor_t up) {
         EXCEPTION_UNSUPPORTED_DEVICE;
     }
 }
+
+void swiglu_packed(tensor_t out, tensor_t gate_up) {
+    CHECK_SAME_DEVICE(out, gate_up);
+    CHECK_SAME_DTYPE(out->dtype(), gate_up->dtype());
+    CHECK_ARGUMENT(out->ndim() == 2 && gate_up->ndim() == 2, "out and gate_up must be 2D tensors");
+    const size_t rows = out->shape()[0];
+    const size_t di = out->shape()[1];
+    CHECK_ARGUMENT(gate_up->shape()[0] == rows && gate_up->shape()[1] == 2 * di,
+                   "gate_up must have shape [rows, 2 * di]");
+    ASSERT(out->isContiguous() && gate_up->isContiguous(), "out and gate_up must be contiguous");
+
+    if (out->numel() == 0) {
+        const auto dtype = out->dtype();
+        if (dtype != WGINFER_DTYPE_F32 && dtype != WGINFER_DTYPE_F16 && dtype != WGINFER_DTYPE_BF16) {
+            EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+        }
+        return;
+    }
+
+    const auto dst_start = reinterpret_cast<std::uintptr_t>(out->data());
+    const auto dst_end = dst_start + out->numel() * out->elementSize();
+    const auto src_start = reinterpret_cast<std::uintptr_t>(gate_up->data());
+    const auto src_end = src_start + gate_up->numel() * gate_up->elementSize();
+    CHECK_ARGUMENT(dst_end <= src_start || src_end <= dst_start, "SwiGLU output overlaps gate_up");
+
+    wginfer::core::context().setDevice(out->deviceType(), out->deviceId());
+#ifdef ENABLE_NVIDIA_API
+    if (out->deviceType() == WGINFER_DEVICE_NVIDIA) {
+        return nvidia::swiglu_packed(out->data(), gate_up->data(), out->dtype(), rows, di);
+    }
+#endif
+    auto gate = gate_up->slice(1, 0, di)->contiguous();
+    auto up = gate_up->slice(1, di, 2 * di)->contiguous();
+    swiglu(out, gate, up);
+}
 } // namespace wginfer::ops

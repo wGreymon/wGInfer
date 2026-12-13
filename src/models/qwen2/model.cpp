@@ -315,13 +315,20 @@ void Model::forward_transformer_block(Request &request, size_t layer_idx, const 
     // 4. MLP
     // x_norm: [seqlen, hs]
     auto gate = activation(_gate, {seqlen, _meta.di});
-    auto up = activation(_up, {seqlen, _meta.di});
-
-    ops::linear(gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
-    ops::linear(up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
-
-    // SwiGLU is the last reader of the gate projection.
-    ops::swiglu(gate, gate, up);
+    auto packed_mlp = _device_type == WGINFER_DEVICE_NVIDIA
+        ? Tensor::joinRows({_weights.mlp_gate_w[layer_idx], _weights.mlp_up_w[layer_idx]})
+        : nullptr;
+    if (packed_mlp) {
+        auto gate_up = activation(_gate_up, {seqlen, 2 * _meta.di});
+        ops::linear(gate_up, x_norm, packed_mlp, nullptr);
+        ops::swiglu_packed(gate, gate_up);
+    } else {
+        auto up = activation(_up, {seqlen, _meta.di});
+        ops::linear(gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
+        ops::linear(up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
+        // SwiGLU is the last reader of the gate projection.
+        ops::swiglu(gate, gate, up);
+    }
 
     auto mlp_out = activation(_mlp_out, {seqlen, _meta.hs});
     ops::linear(mlp_out, gate, _weights.mlp_down_w[layer_idx], nullptr);

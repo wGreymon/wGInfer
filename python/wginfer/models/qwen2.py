@@ -123,6 +123,19 @@ class Qwen2:
                 self.model.set_layer_weight(f"attn_{projection}_w", layer, view)
 
         packed_names = {f"self_attn.{p}_proj.{kind}": (p, kind) for p in "qkv" for kind in ("weight", "bias")}
+        packed_mlp = {}
+
+        def load_mlp_projection(layer, proj, host):
+            if layer not in packed_mlp:
+                packed_mlp[layer] = Tensor((2 * self.meta.di, self.meta.hs), dtype=DataType.BF16, device=self._device)
+            start = 0 if proj == "gate" else self.meta.di
+            view = packed_mlp[layer].slice(0, start, start + self.meta.di)
+            if tuple(host.shape) != tuple(view.shape()):
+                raise ValueError(f"Invalid {proj}_proj.weight shape in layer {layer}: {tuple(host.shape)}")
+            host = host.to(dtype=torch.bfloat16, device="cpu").contiguous()
+            view.load(host.data_ptr())
+            self.model.set_layer_weight(f"mlp_{proj}_w", layer, view)
+
         loaded = 0
         skipped = 0
 
@@ -169,6 +182,10 @@ class Qwen2:
                 suffix = ".".join(parts[3:])
                 if self._device == DeviceType.NVIDIA and suffix in packed_names:
                     load_projection(layer_idx, *packed_names[suffix], t)
+                    loaded += 1
+                    continue
+                if self._device == DeviceType.NVIDIA and suffix in ("mlp.gate_proj.weight", "mlp.up_proj.weight"):
+                    load_mlp_projection(layer_idx, "gate" if suffix.startswith("mlp.gate") else "up", t)
                     loaded += 1
                     continue
                 lt = load_wginfer_tensor_from_torch(t)

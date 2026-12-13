@@ -113,6 +113,7 @@ private:
     TensorBuffer _attn_proj_out; // Attention 投影输出 [seqlen, hs]
     TensorBuffer _gate;          // gate projection, then SwiGLU output [seqlen, di]
     TensorBuffer _up;            // MLP up [seqlen, di]
+    TensorBuffer _gate_up;       // Packed gate+up projection [seqlen, 2 * di]
     TensorBuffer _mlp_out;       // MLP 输出 [seqlen, hs]
     tensor_t _logits;        // 输出 logits [output_rows, voc]
     std::shared_ptr<core::StorageWorkspace> _step_ids_workspace;
