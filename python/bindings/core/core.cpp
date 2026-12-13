@@ -140,6 +140,13 @@ void bind_tensor(py::module_ &m) {
         .def("view", &PyTensor::view)
         .def("permute", &PyTensor::permute)
         .def("slice", &PyTensor::slice, py::arg("dim"), py::arg("start"), py::arg("end"))
+        .def("__dlpack__", &PyTensor::dlpack,
+             py::arg("stream") = py::none(),
+             py::arg("max_version") = py::none(),
+             py::arg("dl_device") = py::none(),
+             py::arg("copy") = py::none())
+        .def("__dlpack_device__", &PyTensor::dlpack_device)
+        .def_static("from_dlpack", &PyTensor::from_dlpack, py::arg("obj"))
         .def("__repr__", [](const PyTensor &self) {
             return "<Tensor shape=" + py::repr(self.shape()).cast<std::string>() + ">";
         });

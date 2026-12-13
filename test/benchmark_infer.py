@@ -308,9 +308,7 @@ def run_backend_only(args, model_path):
         model = load_hf_model(model_path, args.device)
     else:
         model = wginfer.models.create_model(infer_model_type(config), model_path, wginfer_device(args.device))
-        if isinstance(model, wginfer.models.Qwen3_5):
-            # This model uploads its weights lazily. Finish loading before timing the first request.
-            model._ensure_runtime_ready()
+        model.load_weights()
     return benchmark_backend(args, tokenizer, model, prompts)
 
 

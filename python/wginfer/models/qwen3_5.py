@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file as safetensors_load_file
 
 from .._wginfer.core import DataType
@@ -151,19 +152,30 @@ def parse_qwen3_5_text_meta(text_config: dict[str, Any]) -> Qwen3_5TextMeta:
 def load_qwen3_5_weight_index(model_path: str | Path) -> Qwen3_5WeightIndex:
     model_path = Path(model_path)
     index_path = model_path / "model.safetensors.index.json"
-    if not index_path.exists():
-        raise FileNotFoundError(f"model.safetensors.index.json not found in {model_path}")
+    total_size = 0
+    if index_path.exists():
+        with open(index_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
 
-    with open(index_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+        metadata = data.get("metadata")
+        if isinstance(metadata, dict):
+            total_size = int(metadata.get("total_size", 0))
 
-    metadata = data.get("metadata")
-    if not isinstance(metadata, dict):
-        metadata = {}
-
-    weight_map = data.get("weight_map")
-    if not isinstance(weight_map, dict):
-        raise ValueError(f"Invalid weight_map in {index_path}")
+        weight_map = data.get("weight_map")
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"Invalid weight_map in {index_path}")
+    else:
+        safetensor_paths = sorted(model_path.glob("*.safetensors"))
+        if not safetensor_paths:
+            raise FileNotFoundError(
+                f"Neither model.safetensors.index.json nor *.safetensors found in {model_path}"
+            )
+        weight_map = {}
+        for shard_path in safetensor_paths:
+            total_size += shard_path.stat().st_size
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+                for key in f.keys():
+                    weight_map[str(key)] = shard_path.name
 
     shard_files = tuple(sorted({str(v) for v in weight_map.values()}))
     language_model_weight_count = 0
@@ -181,7 +193,7 @@ def load_qwen3_5_weight_index(model_path: str | Path) -> Qwen3_5WeightIndex:
             mtp_weight_count += 1
 
     return Qwen3_5WeightIndex(
-        total_size=int(metadata.get("total_size", 0)),
+        total_size=total_size,
         shard_files=shard_files,
         weight_map={str(k): str(v) for k, v in weight_map.items()},
         language_model_weight_count=language_model_weight_count,
@@ -613,6 +625,9 @@ class Qwen3_5:
         if self.runtime_model is None:
             raise RuntimeError("Qwen3.5 runtime backend is unavailable; rebuild the C++ extension first.")
         self._load_runtime_weights()
+
+    def load_weights(self) -> None:
+        self._ensure_runtime_ready()
 
     def generate(
         self,

@@ -255,6 +255,9 @@ class Qwen2:
         """Create an independent sequence using this model's weights."""
         return self.model.create_request()
 
+    def load_weights(self) -> None:
+        return None
+
     @contextmanager
     def _generation_request(self):
         if self._paged or self._generating:

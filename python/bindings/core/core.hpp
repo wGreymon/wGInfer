@@ -43,6 +43,13 @@ public:
     std::shared_ptr<PyTensor> view(pybind11::args args) const;
     std::shared_ptr<PyTensor> permute(pybind11::args args) const;
     std::shared_ptr<PyTensor> slice(size_t dim, size_t start, size_t end) const;
+    pybind11::object dlpack(
+        pybind11::object stream,
+        pybind11::object max_version,
+        pybind11::object dl_device,
+        pybind11::object copy) const;
+    pybind11::tuple dlpack_device() const;
+    static std::shared_ptr<PyTensor> from_dlpack(pybind11::object obj);
 
 private:
     wginfer::tensor_t tensor_;

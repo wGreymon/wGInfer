@@ -90,6 +90,50 @@ tensor_t Tensor::fromStorage(core::storage_t storage, size_t numel, wginferDataT
     return tensor_t(new Tensor({dtype, {numel}, {1}, numel}, std::move(storage)));
 }
 
+tensor_t Tensor::fromExternal(
+    core::storage_t storage,
+    const std::vector<size_t> &shape,
+    const std::vector<ptrdiff_t> &strides,
+    wginferDataType_t dtype,
+    size_t byte_offset) {
+    if (!storage) {
+        throw std::invalid_argument("Tensor::fromExternal: storage must not be null");
+    }
+    if (shape.size() != strides.size()) {
+        throw std::invalid_argument("Tensor::fromExternal: shape and strides rank mismatch");
+    }
+    const size_t elem_size = utils::dsize(dtype);
+    if (elem_size == 0) {
+        throw std::invalid_argument("Tensor::fromExternal: invalid dtype");
+    }
+
+    size_t numel = 1;
+    size_t max_elem_offset = 0;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (strides[i] < 0) {
+            throw std::invalid_argument("Tensor::fromExternal: negative strides are not supported");
+        }
+        numel = checkedProduct(numel, shape[i], "Tensor element count exceeds size_t");
+        if (shape[i] > 1) {
+            const size_t axis_span = checkedProduct(
+                shape[i] - 1, static_cast<size_t>(strides[i]), "Tensor stride span exceeds size_t");
+            if (max_elem_offset > std::numeric_limits<size_t>::max() - axis_span) {
+                throw std::overflow_error("Tensor stride span exceeds size_t");
+            }
+            max_elem_offset += axis_span;
+        }
+    }
+
+    const size_t required_elems = (numel == 0) ? 0 : (max_elem_offset + 1);
+    const size_t required_bytes = checkedProduct(required_elems, elem_size, "Tensor byte size exceeds size_t");
+    if (byte_offset > storage->size() || required_bytes > storage->size() - byte_offset) {
+        throw std::invalid_argument("Tensor::fromExternal: storage is smaller than tensor extent");
+    }
+
+    TensorMeta meta{dtype, shape, strides, numel};
+    return tensor_t(new Tensor(std::move(meta), std::move(storage), byte_offset));
+}
+
 tensor_t Tensor::fromWorkspace(core::StorageWorkspace &workspace, const std::vector<size_t> &shape,
                                wginferDataType_t dtype, wginferStream_t stream) {
     auto meta = contiguousMeta(shape, dtype);
