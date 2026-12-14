@@ -11,10 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
 
+from wginfer._wginfer.models import Qwen3_5LayerType, Qwen3_5Meta, Qwen3_5Model
 from wginfer.core import DataType, DeviceType, Ops, RuntimeAPI, Tensor
-from wginfer.models.qwen3_5 import load_qwen3_5_weight_index
+from wginfer.models.qwen3_5 import load_qwen3_5_weight_index, parse_qwen3_5_text_meta
 
 if __package__:
     from . import test_benchmark_infer
@@ -315,6 +317,396 @@ class TestChatServer(unittest.TestCase):
             if ev.get("choices") and ev["choices"][0]["finish_reason"] is not None
         ]
         self.assertEqual(finish_len, ["length"])
+
+
+def _pt_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.to(torch.float32)
+    inv_rms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
+    return (xf * inv_rms * w.float()).to(x.dtype)
+
+
+def _pt_apply_mrope(
+    x: torch.Tensor,
+    pos_3d: torch.Tensor,
+    rotary_dim: int,
+    theta: float,
+    mrope_section: tuple[int, int, int],
+    interleaved: bool,
+) -> torch.Tensor:
+    half = rotary_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=x.device) / rotary_dim))
+    freqs = pos_3d.to(device=x.device, dtype=torch.float32)[..., None] * inv_freq[None, None, :]
+    if interleaved:
+        combined = freqs[0].clone()
+        _, sec_h, sec_w = mrope_section
+        for dim_idx, offset, sec in ((1, 1, sec_h), (2, 2, sec_w)):
+            length = sec * 3
+            idx = slice(offset, length, 3)
+            combined[:, idx] = freqs[dim_idx, :, idx]
+    else:
+        sec_t, sec_h, _ = mrope_section
+        combined = torch.cat(
+            [
+                freqs[0, :, :sec_t],
+                freqs[1, :, sec_t : sec_t + sec_h],
+                freqs[2, :, sec_t + sec_h :],
+            ],
+            dim=-1,
+        )
+    cos = combined.cos()[:, None, :]
+    sin = combined.sin()[:, None, :]
+    xf = x.to(torch.float32)
+    x_rot = xf[..., :rotary_dim]
+    x_pass = xf[..., rotary_dim:]
+    a = x_rot[..., :half]
+    b = x_rot[..., half:]
+    out_rot = torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)
+    return torch.cat([out_rot, x_pass], dim=-1).to(x.dtype)
+
+
+class _TinyHybridQwen3_5Ref:
+    def __init__(self, weights: dict[str, torch.Tensor], cfg: dict):
+        self.w = weights
+        self.cfg = cfg
+        self.conv_state = torch.zeros(
+            cfg["linear_conv_kernel_dim"] - 1,
+            2 * cfg["lk_heads"] * cfg["lk_dim"] + cfg["lv_heads"] * cfg["lv_dim"],
+            dtype=weights["in_embed"].dtype,
+            device=weights["in_embed"].device,
+        )
+        self.rec_state = torch.zeros(
+            cfg["lv_heads"], cfg["lk_dim"], cfg["lv_dim"],
+            dtype=torch.float32,
+            device=weights["in_embed"].device,
+        )
+        self.k_cache = None
+        self.v_cache = None
+
+    def reset(self):
+        self.conv_state.zero_()
+        self.rec_state.zero_()
+        self.k_cache = None
+        self.v_cache = None
+
+    def step(self, inputs_embeds: torch.Tensor, pos_3d: torch.Tensor) -> torch.Tensor:
+        cfg = self.cfg
+        w = self.w
+        eps = cfg["eps"]
+        seqlen = inputs_embeds.shape[0]
+        x = inputs_embeds
+
+        # Layer 0: linear attention
+        x_norm = _pt_rms_norm(x, w["0.attn_norm_w"], eps)
+        qkv = x_norm @ w["0.qkv_w"].T
+        z = (x_norm @ w["0.z_w"].T).view(seqlen, cfg["lv_heads"], cfg["lv_dim"])
+        a = x_norm @ w["0.a_w"].T
+        b = x_norm @ w["0.b_w"].T
+
+        conv_buf = torch.cat([self.conv_state, qkv], dim=0)
+        self.conv_state = conv_buf[-(cfg["linear_conv_kernel_dim"] - 1) :].clone()
+        mixed = F.conv1d(
+            conv_buf.T.unsqueeze(0).float(),
+            w["0.conv_w"].float(),
+            groups=conv_buf.shape[1],
+        )[0].T
+        mixed = F.silu(mixed).to(x.dtype)
+
+        k_dim_tot = cfg["lk_heads"] * cfg["lk_dim"]
+        v_dim_tot = cfg["lv_heads"] * cfg["lv_dim"]
+        q, k, v = torch.split(mixed, [k_dim_tot, k_dim_tot, v_dim_tot], dim=-1)
+        q = q.view(seqlen, cfg["lk_heads"], cfg["lk_dim"]).float()
+        k = k.view(seqlen, cfg["lk_heads"], cfg["lk_dim"]).float()
+        v = v.view(seqlen, cfg["lv_heads"], cfg["lv_dim"]).float()
+        q = q * torch.rsqrt((q * q).sum(dim=-1, keepdim=True) + 1e-6) * (cfg["lk_dim"] ** -0.5)
+        k = k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
+        rep = cfg["lv_heads"] // cfg["lk_heads"]
+        q = q.repeat_interleave(rep, dim=1)
+        k = k.repeat_interleave(rep, dim=1)
+        g = -w["0.a_log"].float().exp() * F.softplus(a.float() + w["0.dt_bias"].float())
+        beta = torch.sigmoid(b.float())
+
+        lin_outs = []
+        for t in range(seqlen):
+            self.rec_state = self.rec_state * g[t].exp()[:, None, None]
+            kv_mem = (self.rec_state * k[t, :, :, None]).sum(dim=1)
+            delta = (v[t] - kv_mem) * beta[t, :, None]
+            self.rec_state = self.rec_state + k[t, :, :, None] * delta[:, None, :]
+            lin_outs.append((self.rec_state * q[t, :, :, None]).sum(dim=1))
+        lin_out = torch.stack(lin_outs, dim=0).to(x.dtype)
+        gated_lin = _pt_rms_norm(lin_out, w["0.norm_w"], eps) * F.silu(z.float()).to(x.dtype)
+        attn_proj = gated_lin.reshape(seqlen, v_dim_tot) @ w["0.o_w"].T
+
+        x = x + attn_proj
+        x_norm = _pt_rms_norm(x, w["0.mlp_norm_w"], eps)
+        mlp_h = F.silu((x_norm @ w["0.gate_w"].T).float()).to(x.dtype) * (x_norm @ w["0.up_w"].T)
+        x = x + mlp_h @ w["0.down_w"].T
+
+        # Layer 1: full attention
+        x_norm = _pt_rms_norm(x, w["1.attn_norm_w"], eps)
+        q_gate = (x_norm @ w["1.q_w"].T).view(seqlen, cfg["nh"], 2 * cfg["dh"])
+        q_raw, gate = q_gate[..., : cfg["dh"]], q_gate[..., cfg["dh"] :].reshape(seqlen, cfg["nh"] * cfg["dh"])
+        q1 = _pt_rms_norm(q_raw, w["1.q_norm_w"], eps)
+        k1 = _pt_rms_norm((x_norm @ w["1.k_w"].T).view(seqlen, cfg["nkvh"], cfg["dh"]), w["1.k_norm_w"], eps)
+        v1 = (x_norm @ w["1.v_w"].T).view(seqlen, cfg["nkvh"], cfg["dh"])
+
+        rotary_dim = int(cfg["dh"] * cfg["partial_rotary_factor"]) & ~1
+        q1 = _pt_apply_mrope(q1, pos_3d, rotary_dim, cfg["theta"], cfg["mrope_section"], cfg["mrope_interleaved"])
+        k1 = _pt_apply_mrope(k1, pos_3d, rotary_dim, cfg["theta"], cfg["mrope_section"], cfg["mrope_interleaved"])
+
+        past_len = 0 if self.k_cache is None else self.k_cache.shape[0]
+        self.k_cache = k1 if self.k_cache is None else torch.cat([self.k_cache, k1], dim=0)
+        self.v_cache = v1 if self.v_cache is None else torch.cat([self.v_cache, v1], dim=0)
+        total_len = self.k_cache.shape[0]
+
+        gqa = cfg["nh"] // cfg["nkvh"]
+        k_exp = self.k_cache.repeat_interleave(gqa, dim=1)
+        v_exp = self.v_cache.repeat_interleave(gqa, dim=1)
+        scores = torch.einsum("qhd,khd->hqk", q1.float(), k_exp.float()) * (cfg["dh"] ** -0.5)
+        q_pos = torch.arange(past_len, past_len + seqlen, device=x.device)[:, None]
+        k_pos = torch.arange(total_len, device=x.device)[None, :]
+        scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+        probs = F.softmax(scores, dim=-1).to(x.dtype)
+        attn_out = torch.einsum("hqk,khd->qhd", probs.float(), v_exp.float()).to(x.dtype)
+        gated_full = attn_out.reshape(seqlen, cfg["nh"] * cfg["dh"]) * torch.sigmoid(gate.float()).to(x.dtype)
+        full_proj = gated_full @ w["1.o_w"].T
+
+        x = x + full_proj
+        x_norm = _pt_rms_norm(x, w["1.mlp_norm_w"], eps)
+        mlp_h = F.silu((x_norm @ w["1.gate_w"].T).float()).to(x.dtype) * (x_norm @ w["1.up_w"].T)
+        x = x + mlp_h @ w["1.down_w"].T
+
+        x_final = _pt_rms_norm(x, w["out_norm_w"], eps)
+        return x_final @ w["in_embed"].T
+
+
+class TestQwen3_5MultimodalLLM(unittest.TestCase):
+    @staticmethod
+    def _to_wg(tensor: torch.Tensor, device: DeviceType, dtype: DataType | None = None) -> Tensor:
+        dt_map = {DataType.F32: torch.float32, DataType.BF16: torch.bfloat16, DataType.F16: torch.float16}
+        if dtype is not None:
+            tensor = tensor.to(dt_map[dtype])
+        else:
+            dtype = {torch.float32: DataType.F32, torch.bfloat16: DataType.BF16, torch.float16: DataType.F16}[tensor.dtype]
+        pt_host = tensor.detach().cpu().contiguous()
+        t = Tensor(list(pt_host.shape), dtype, device)
+        t.load(pt_host.data_ptr())
+        return t
+
+    def _build_synthetic_pair(self, device: DeviceType, dtype: DataType):
+        pt_dtype = torch.float32 if dtype == DataType.F32 else torch.bfloat16
+        pt_dev = "cuda" if device == DeviceType.NVIDIA else "cpu"
+        gen = torch.Generator(device="cpu").manual_seed(42)
+
+        def rand(*shape, dt=pt_dtype, scale=0.05):
+            return (torch.randn(*shape, generator=gen, dtype=torch.float32) * scale).to(device=pt_dev, dtype=dt)
+
+        def ones(*shape, dt=pt_dtype):
+            return torch.ones(*shape, device=pt_dev, dtype=dt)
+
+        cfg = {
+            "hs": 64,
+            "nh": 4,
+            "nkvh": 2,
+            "dh": 32,
+            "di": 128,
+            "voc": 64,
+            "maxseq": 64,
+            "eps": 1e-6,
+            "theta": 10000.0,
+            "partial_rotary_factor": 0.5,
+            "lk_heads": 2,
+            "lv_heads": 4,
+            "lk_dim": 16,
+            "lv_dim": 16,
+            "linear_conv_kernel_dim": 4,
+            "mrope_interleaved": True,
+            "mrope_section": (3, 3, 2),
+        }
+        qkv_dim = 2 * cfg["lk_heads"] * cfg["lk_dim"] + cfg["lv_heads"] * cfg["lv_dim"]
+        val_dim = cfg["lv_heads"] * cfg["lv_dim"]
+        w = {
+            "in_embed": rand(cfg["voc"], cfg["hs"], scale=0.2),
+            "out_norm_w": ones(cfg["hs"]) + rand(cfg["hs"], scale=0.1),
+            "0.attn_norm_w": ones(cfg["hs"]) + rand(cfg["hs"], scale=0.1),
+            "0.mlp_norm_w": ones(cfg["hs"]) + rand(cfg["hs"], scale=0.1),
+            "0.gate_w": rand(cfg["di"], cfg["hs"]),
+            "0.up_w": rand(cfg["di"], cfg["hs"]),
+            "0.down_w": rand(cfg["hs"], cfg["di"]),
+            "0.qkv_w": rand(qkv_dim, cfg["hs"]),
+            "0.z_w": rand(val_dim, cfg["hs"]),
+            "0.a_w": rand(cfg["lv_heads"], cfg["hs"]),
+            "0.b_w": rand(cfg["lv_heads"], cfg["hs"]),
+            "0.o_w": rand(cfg["hs"], val_dim),
+            "0.norm_w": ones(cfg["lv_dim"]) + rand(cfg["lv_dim"], scale=0.1),
+            "0.dt_bias": rand(cfg["lv_heads"], scale=0.1),
+            "0.a_log": torch.linspace(-2.0, -0.5, cfg["lv_heads"], dtype=torch.float32, device=pt_dev),
+            "0.conv_w": rand(qkv_dim, 1, cfg["linear_conv_kernel_dim"], scale=0.2),
+            "1.attn_norm_w": ones(cfg["hs"]) + rand(cfg["hs"], scale=0.1),
+            "1.mlp_norm_w": ones(cfg["hs"]) + rand(cfg["hs"], scale=0.1),
+            "1.gate_w": rand(cfg["di"], cfg["hs"]),
+            "1.up_w": rand(cfg["di"], cfg["hs"]),
+            "1.down_w": rand(cfg["hs"], cfg["di"]),
+            "1.q_w": rand(cfg["nh"] * cfg["dh"] * 2, cfg["hs"]),
+            "1.k_w": rand(cfg["nkvh"] * cfg["dh"], cfg["hs"]),
+            "1.v_w": rand(cfg["nkvh"] * cfg["dh"], cfg["hs"]),
+            "1.o_w": rand(cfg["hs"], cfg["nh"] * cfg["dh"]),
+            "1.q_norm_w": ones(cfg["dh"]) + rand(cfg["dh"], scale=0.1),
+            "1.k_norm_w": ones(cfg["dh"]) + rand(cfg["dh"], scale=0.1),
+        }
+
+        meta = Qwen3_5Meta()
+        meta.dtype = dtype
+        meta.nlayer = 2
+        meta.hs = cfg["hs"]
+        meta.nh = cfg["nh"]
+        meta.nkvh = cfg["nkvh"]
+        meta.dh = cfg["dh"]
+        meta.di = cfg["di"]
+        meta.maxseq = cfg["maxseq"]
+        meta.voc = cfg["voc"]
+        meta.epsilon = cfg["eps"]
+        meta.theta = cfg["theta"]
+        meta.end_token = 63
+        meta.tie_word_embeddings = True
+        meta.full_attention_interval = 2
+        meta.linear_num_key_heads = cfg["lk_heads"]
+        meta.linear_num_value_heads = cfg["lv_heads"]
+        meta.linear_key_head_dim = cfg["lk_dim"]
+        meta.linear_value_head_dim = cfg["lv_dim"]
+        meta.linear_conv_kernel_dim = cfg["linear_conv_kernel_dim"]
+        meta.partial_rotary_factor = cfg["partial_rotary_factor"]
+        meta.mrope_interleaved = cfg["mrope_interleaved"]
+        meta.mrope_section_t, meta.mrope_section_h, meta.mrope_section_w = cfg["mrope_section"]
+
+        layer_types = [Qwen3_5LayerType.LINEAR_ATTENTION, Qwen3_5LayerType.FULL_ATTENTION]
+        model = Qwen3_5Model(meta, layer_types, device, 0)
+        model.set_weight("in_embed", self._to_wg(w["in_embed"], device, dtype))
+        model.set_weight("out_norm_w", self._to_wg(w["out_norm_w"], device, dtype))
+
+        for l in (0, 1):
+            model.set_layer_weight("attn_norm_w", l, self._to_wg(w[f"{l}.attn_norm_w"], device, dtype))
+            model.set_layer_weight("mlp_norm_w", l, self._to_wg(w[f"{l}.mlp_norm_w"], device, dtype))
+            model.set_layer_weight("mlp_gate_w", l, self._to_wg(w[f"{l}.gate_w"], device, dtype))
+            model.set_layer_weight("mlp_up_w", l, self._to_wg(w[f"{l}.up_w"], device, dtype))
+            model.set_layer_weight("mlp_down_w", l, self._to_wg(w[f"{l}.down_w"], device, dtype))
+
+        model.set_layer_weight("linear_attn_qkv_w", 0, self._to_wg(w["0.qkv_w"], device, dtype))
+        model.set_layer_weight("linear_attn_z_w", 0, self._to_wg(w["0.z_w"], device, dtype))
+        model.set_layer_weight("linear_attn_a_w", 0, self._to_wg(w["0.a_w"], device, dtype))
+        model.set_layer_weight("linear_attn_b_w", 0, self._to_wg(w["0.b_w"], device, dtype))
+        model.set_layer_weight("linear_attn_o_w", 0, self._to_wg(w["0.o_w"], device, dtype))
+        model.set_layer_weight("linear_attn_norm_w", 0, self._to_wg(w["0.norm_w"], device, dtype))
+        model.set_layer_weight("linear_attn_dt_bias", 0, self._to_wg(w["0.dt_bias"], device, dtype))
+        model.set_layer_weight("linear_attn_a_log", 0, self._to_wg(w["0.a_log"], device, DataType.F32))
+        model.set_layer_weight("linear_attn_conv_w", 0, self._to_wg(w["0.conv_w"], device, dtype))
+
+        model.set_layer_weight("full_attn_q_w", 1, self._to_wg(w["1.q_w"], device, dtype))
+        model.set_layer_weight("full_attn_k_w", 1, self._to_wg(w["1.k_w"], device, dtype))
+        model.set_layer_weight("full_attn_v_w", 1, self._to_wg(w["1.v_w"], device, dtype))
+        model.set_layer_weight("full_attn_o_w", 1, self._to_wg(w["1.o_w"], device, dtype))
+        model.set_layer_weight("full_attn_q_norm_w", 1, self._to_wg(w["1.q_norm_w"], device, dtype))
+        model.set_layer_weight("full_attn_k_norm_w", 1, self._to_wg(w["1.k_norm_w"], device, dtype))
+
+        ref = _TinyHybridQwen3_5Ref(w, cfg)
+        return model, ref, w, cfg
+
+    def _run_multimodal_llm_checks(self, device: DeviceType, dtype: DataType, atol: float):
+        model, ref, w, _ = self._build_synthetic_pair(device, dtype)
+        pt_dev = "cuda" if device == DeviceType.NVIDIA else "cpu"
+
+        # 1) Uniform 3D position_ids over token embeddings matches forward_logits(token_ids)
+        token_ids = [1, 5, 9, 13, 21, 7]
+        logits_ids = torch.from_dlpack(model.forward_logits(token_ids)).clone()
+        embeds_from_ids = w["in_embed"][torch.tensor(token_ids, device=pt_dev)]
+        embeds_snap = embeds_from_ids.clone()
+        wg_embeds = Tensor.from_dlpack(embeds_from_ids)
+        pos_1d = list(range(len(token_ids)))
+        uniform_pos = pos_1d + pos_1d + pos_1d
+        logits_uniform = torch.from_dlpack(model.forward_logits_embeds(wg_embeds, uniform_pos, 0)).clone()
+        self.assertTrue(torch.equal(embeds_from_ids, embeds_snap))
+        self.assertTrue(
+            torch.allclose(logits_ids.float(), logits_uniform.float(), atol=atol, rtol=atol),
+            msg=f"max diff={float((logits_ids - logits_uniform).abs().max())}",
+        )
+
+        # 2) Non-uniform 3D multimodal position_ids + fused vision-like embeddings vs PyTorch ref
+        seqlen = 8
+        mm_embeds = embeds_from_ids.new_empty(seqlen, w["in_embed"].shape[1])
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        mm_embeds.copy_((torch.randn(seqlen, w["in_embed"].shape[1], generator=gen) * 0.2).to(mm_embeds))
+        mm_snap = mm_embeds.clone()
+        # Simulate 2 text tokens, 2x2 image tokens sharing T=2, H in {2,3}, W in {2,3}, then 2 text tokens
+        pos_3d = torch.tensor(
+            [
+                [0, 1, 2, 2, 2, 2, 4, 5],  # T
+                [0, 1, 2, 2, 3, 3, 4, 5],  # H
+                [0, 1, 2, 3, 2, 3, 4, 5],  # W
+            ],
+            dtype=torch.int64,
+            device=pt_dev,
+        )
+        rope_delta = (4 - seqlen)  # e.g. 6 - 8 = -2 (simulating 2D grid compressing positions)
+        ref.reset()
+        ref_logits = ref.step(mm_embeds, pos_3d)
+        wg_mm = Tensor.from_dlpack(mm_embeds)
+        wg_logits = torch.from_dlpack(
+            model.forward_logits_embeds(wg_mm, pos_3d.cpu().reshape(-1).tolist(), rope_delta)
+        ).clone()
+        self.assertTrue(torch.equal(mm_embeds, mm_snap))
+        self.assertEqual(model.cache_len(), seqlen)
+        self.assertEqual(model.rope_delta(), rope_delta)
+        self.assertTrue(
+            torch.allclose(wg_logits.float(), ref_logits.float(), atol=atol, rtol=atol),
+            msg=f"max diff={float((wg_logits.float() - ref_logits.float()).abs().max())}",
+        )
+
+        # 3) infer_embeds + multiple greedy decode steps (with negative rope_delta and CUDA Graph)
+        model.reset_cache()
+        self.assertEqual(model.cache_len(), 0)
+        self.assertEqual(model.rope_delta(), 0)
+        ref.reset()
+        ref_first_logits = ref.step(mm_embeds, pos_3d)[-1]
+        ref_tok = int(torch.argmax(ref_first_logits.float()).item())
+        wg_tok = int(model.infer_embeds(wg_mm, pos_3d.cpu().reshape(-1).tolist(), rope_delta, 1, 1.0, 0.0))
+        self.assertEqual(wg_tok, ref_tok)
+        self.assertEqual(model.cache_len(), seqlen)
+        self.assertEqual(model.rope_delta(), rope_delta)
+
+        for step in range(4):
+            cur_cache_len = seqlen + step
+            rope_pos = cur_cache_len + rope_delta
+            step_pos = torch.full((3, 1), rope_pos, dtype=torch.int64, device=pt_dev)
+            ref_next_logits = ref.step(w["in_embed"][ref_tok : ref_tok + 1], step_pos)[0]
+            ref_tok = int(torch.argmax(ref_next_logits.float()).item())
+            wg_tok = int(model.infer([wg_tok], 1, 1.0, 0.0))
+            self.assertEqual(wg_tok, ref_tok, msg=f"decode step {step} mismatch")
+
+    def test_mrope_config_parsing(self):
+        meta = parse_qwen3_5_text_meta(
+            {
+                "num_hidden_layers": 4,
+                "hidden_size": 2048,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "rope_parameters": {
+                    "mrope_interleaved": True,
+                    "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                },
+            }
+        )
+        self.assertTrue(meta.mrope_interleaved)
+        self.assertEqual(meta.mrope_section, (11, 11, 10))
+
+    def test_qwen3_5_multimodal_llm_cpu(self):
+        self._run_multimodal_llm_checks(DeviceType.CPU, DataType.F32, atol=1e-4)
+
+    def test_qwen3_5_multimodal_llm_cuda(self):
+        if RuntimeAPI(DeviceType.NVIDIA).get_device_count() == 0 or not torch.cuda.is_available():
+            self.skipTest("CUDA device unavailable")
+        self._run_multimodal_llm_checks(DeviceType.NVIDIA, DataType.BF16, atol=3e-2)
 
 
 if __name__ == "__main__":
