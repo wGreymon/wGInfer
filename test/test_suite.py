@@ -14,7 +14,13 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
-from wginfer._wginfer.models import Qwen3_5LayerType, Qwen3_5Meta, Qwen3_5Model
+from wginfer._wginfer.models import (
+    Qwen3_5LayerType,
+    Qwen3_5Meta,
+    Qwen3_5Model,
+    Qwen3_5VisionMeta,
+    Qwen3_5VisionModel,
+)
 from wginfer.core import DataType, DeviceType, Ops, RuntimeAPI, Tensor
 from wginfer.models.qwen3_5 import load_qwen3_5_weight_index, parse_qwen3_5_text_meta
 
@@ -707,6 +713,238 @@ class TestQwen3_5MultimodalLLM(unittest.TestCase):
         if RuntimeAPI(DeviceType.NVIDIA).get_device_count() == 0 or not torch.cuda.is_available():
             self.skipTest("CUDA device unavailable")
         self._run_multimodal_llm_checks(DeviceType.NVIDIA, DataType.BF16, atol=3e-2)
+
+
+def _pt_vision_grid_precompute(grid_thw: torch.Tensor, side: int, merge: int, head_dim: int, theta: float):
+    spatial_dim = head_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32, device=grid_thw.device) / spatial_dim))
+    all_idx, all_w, all_pos, seqlens = [], [], [], []
+    for t, h, w in grid_thw.tolist():
+        within = torch.arange(h * w, device=grid_thw.device)
+        blocks_w = w // merge
+        in_col = within % merge
+        in_row = (within // merge) % merge
+        block_col = (within // (merge * merge)) % blocks_w
+        block_row = within // (merge * merge * blocks_w)
+        row = block_row * merge + in_row
+        col = block_col * merge + in_col
+
+        def axis_taps(idx_1d, size):
+            src = idx_1d.float() * (side - 1) / max(size - 1, 1)
+            fl = torch.floor(src)
+            offsets = torch.tensor([0, 1], device=grid_thw.device)
+            taps = (fl.long()[:, None] + offsets).clamp(0, side - 1)
+            dist = (src[:, None] - fl[:, None] - offsets).abs()
+            wts = (1.0 - dist).clamp(min=0.0)
+            return taps, wts
+
+        ht, hw_t = axis_taps(row, h)
+        wt, ww_t = axis_taps(col, w)
+        idx = (ht[:, :, None] * side + wt[:, None, :]).reshape(-1, 4)
+        wts = (hw_t[:, :, None] * ww_t[:, None, :]).reshape(-1, 4)
+        pos_hw = torch.stack([row, col], dim=-1)
+        all_idx.append(idx.repeat(t, 1))
+        all_w.append(wts.repeat(t, 1))
+        all_pos.append(pos_hw.repeat(t, 1))
+        seqlens.extend([h * w] * t)
+
+    idx = torch.cat(all_idx, dim=0)
+    wts = torch.cat(all_w, dim=0)
+    pos = torch.cat(all_pos, dim=0)
+    freqs = pos[..., None].float() * inv_freq
+    freq_hw = torch.cat([freqs[:, 0], freqs[:, 1]], dim=-1)
+    emb = torch.cat([freq_hw, freq_hw], dim=-1)
+    cu = F.pad(torch.tensor(seqlens, dtype=torch.int32, device=grid_thw.device).cumsum(0), (1, 0), value=0)
+    return idx, wts, emb.cos(), emb.sin(), cu
+
+
+def _pt_vision_forward(pixel_values: torch.Tensor, grid_thw: torch.Tensor, w: dict[str, torch.Tensor], cfg: dict) -> torch.Tensor:
+    eps = cfg["eps"]
+    merge = cfg["spatial_merge_size"]
+    side = int(cfg["num_position_embeddings"] ** 0.5)
+    head_dim = cfg["hidden_size"] // cfg["num_heads"]
+    idx, wts, cos, sin, cu = _pt_vision_grid_precompute(grid_thw, side, merge, head_dim, cfg["rope_theta"])
+
+    patch_in = pixel_values.view(-1, cfg["in_channels"], cfg["temporal_patch_size"], cfg["patch_size"], cfg["patch_size"])
+    x = F.conv3d(
+        patch_in,
+        w["patch_embed_w"],
+        w["patch_embed_b"],
+        stride=(cfg["temporal_patch_size"], cfg["patch_size"], cfg["patch_size"]),
+    ).view(-1, cfg["hidden_size"])
+    pe = (w["pos_embed_w"][idx] * wts[:, :, None]).sum(dim=1).to(x.dtype)
+    x = x + pe
+
+    def rotate_half(t):
+        h = t.shape[-1] // 2
+        return torch.cat((-t[..., h:], t[..., :h]), dim=-1)
+
+    for b in range(cfg["depth"]):
+        xn = F.layer_norm(x.float(), (cfg["hidden_size"],), w[f"{b}.norm1_w"].float(), w[f"{b}.norm1_b"].float(), eps).to(x.dtype)
+        qkv = F.linear(xn, w[f"{b}.attn_qkv_w"], w[f"{b}.attn_qkv_b"]).reshape(x.shape[0], 3, cfg["num_heads"], head_dim)
+        q, k, v = qkv.permute(1, 0, 2, 3).unbind(0)
+        q = (q.float() * cos[:, None, :] + rotate_half(q.float()) * sin[:, None, :]).to(x.dtype)
+        k = (k.float() * cos[:, None, :] + rotate_half(k.float()) * sin[:, None, :]).to(x.dtype)
+
+        chunks = []
+        for s_idx in range(len(cu) - 1):
+            s0, s1 = int(cu[s_idx].item()), int(cu[s_idx + 1].item())
+            qs = q[s0:s1].transpose(0, 1).float()
+            ks = k[s0:s1].transpose(0, 1).float()
+            vs = v[s0:s1].transpose(0, 1).float()
+            scores = torch.matmul(qs, ks.transpose(-1, -2)) * (head_dim ** -0.5)
+            probs = F.softmax(scores, dim=-1)
+            attn = torch.matmul(probs, vs).transpose(0, 1).contiguous().to(x.dtype)
+            chunks.append(attn)
+        attn_flat = torch.cat(chunks, dim=0).reshape(x.shape[0], cfg["hidden_size"])
+        x = x + F.linear(attn_flat, w[f"{b}.attn_proj_w"], w[f"{b}.attn_proj_b"])
+
+        xn2 = F.layer_norm(x.float(), (cfg["hidden_size"],), w[f"{b}.norm2_w"].float(), w[f"{b}.norm2_b"].float(), eps).to(x.dtype)
+        mid = F.gelu(F.linear(xn2, w[f"{b}.mlp_fc1_w"], w[f"{b}.mlp_fc1_b"]), approximate="tanh")
+        x = x + F.linear(mid, w[f"{b}.mlp_fc2_w"], w[f"{b}.mlp_fc2_b"])
+
+    xm = F.layer_norm(x.float(), (cfg["hidden_size"],), w["merger_norm_w"].float(), w["merger_norm_b"].float(), eps).to(x.dtype)
+    xm = xm.view(-1, cfg["hidden_size"] * merge * merge)
+    xm = F.gelu(F.linear(xm, w["merger_fc1_w"], w["merger_fc1_b"]), approximate="none")
+    return F.linear(xm, w["merger_fc2_w"], w["merger_fc2_b"])
+
+
+class TestQwen3_5VisionModel(unittest.TestCase):
+    def _run_vision_checks(self, device: DeviceType, dtype: DataType, atol: float):
+        pt_dtype = torch.float32 if dtype == DataType.F32 else torch.bfloat16
+        pt_dev = "cuda" if device == DeviceType.NVIDIA else "cpu"
+        gen = torch.Generator(device="cpu").manual_seed(99)
+
+        def rand(*shape, scale=0.08):
+            return (torch.randn(*shape, generator=gen, dtype=torch.float32) * scale).to(device=pt_dev, dtype=pt_dtype)
+
+        def ones(*shape):
+            return torch.ones(*shape, device=pt_dev, dtype=pt_dtype)
+
+        cfg = {
+            "depth": 2,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "in_channels": 3,
+            "patch_size": 4,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "out_hidden_size": 96,
+            "num_position_embeddings": 16,
+            "eps": 1e-6,
+            "rope_theta": 10000.0,
+        }
+        patch_in_dim = cfg["in_channels"] * cfg["temporal_patch_size"] * cfg["patch_size"] * cfg["patch_size"]
+        merged_dim = cfg["hidden_size"] * (cfg["spatial_merge_size"] ** 2)
+        w = {
+            "patch_embed_w": rand(cfg["hidden_size"], cfg["in_channels"], cfg["temporal_patch_size"], cfg["patch_size"], cfg["patch_size"], scale=0.1),
+            "patch_embed_b": rand(cfg["hidden_size"], scale=0.05),
+            "pos_embed_w": rand(cfg["num_position_embeddings"], cfg["hidden_size"], scale=0.1),
+            "merger_norm_w": ones(cfg["hidden_size"]) + rand(cfg["hidden_size"], scale=0.05),
+            "merger_norm_b": rand(cfg["hidden_size"], scale=0.05),
+            "merger_fc1_w": rand(merged_dim, merged_dim, scale=0.05),
+            "merger_fc1_b": rand(merged_dim, scale=0.05),
+            "merger_fc2_w": rand(cfg["out_hidden_size"], merged_dim, scale=0.05),
+            "merger_fc2_b": rand(cfg["out_hidden_size"], scale=0.05),
+        }
+        for b in range(cfg["depth"]):
+            w[f"{b}.norm1_w"] = ones(cfg["hidden_size"]) + rand(cfg["hidden_size"], scale=0.05)
+            w[f"{b}.norm1_b"] = rand(cfg["hidden_size"], scale=0.05)
+            w[f"{b}.norm2_w"] = ones(cfg["hidden_size"]) + rand(cfg["hidden_size"], scale=0.05)
+            w[f"{b}.norm2_b"] = rand(cfg["hidden_size"], scale=0.05)
+            w[f"{b}.attn_qkv_w"] = rand(3 * cfg["hidden_size"], cfg["hidden_size"])
+            w[f"{b}.attn_qkv_b"] = rand(3 * cfg["hidden_size"], scale=0.05)
+            w[f"{b}.attn_proj_w"] = rand(cfg["hidden_size"], cfg["hidden_size"])
+            w[f"{b}.attn_proj_b"] = rand(cfg["hidden_size"], scale=0.05)
+            w[f"{b}.mlp_fc1_w"] = rand(cfg["intermediate_size"], cfg["hidden_size"])
+            w[f"{b}.mlp_fc1_b"] = rand(cfg["intermediate_size"], scale=0.05)
+            w[f"{b}.mlp_fc2_w"] = rand(cfg["hidden_size"], cfg["intermediate_size"])
+            w[f"{b}.mlp_fc2_b"] = rand(cfg["hidden_size"], scale=0.05)
+
+        meta = Qwen3_5VisionMeta()
+        meta.dtype = dtype
+        meta.depth = cfg["depth"]
+        meta.hidden_size = cfg["hidden_size"]
+        meta.intermediate_size = cfg["intermediate_size"]
+        meta.num_heads = cfg["num_heads"]
+        meta.in_channels = cfg["in_channels"]
+        meta.patch_size = cfg["patch_size"]
+        meta.temporal_patch_size = cfg["temporal_patch_size"]
+        meta.spatial_merge_size = cfg["spatial_merge_size"]
+        meta.out_hidden_size = cfg["out_hidden_size"]
+        meta.num_position_embeddings = cfg["num_position_embeddings"]
+        meta.layer_norm_eps = cfg["eps"]
+        meta.rope_theta = cfg["rope_theta"]
+
+        vit = Qwen3_5VisionModel(meta, device, 0)
+        for name in (
+            "patch_embed_w", "patch_embed_b", "pos_embed_w",
+            "merger_norm_w", "merger_norm_b", "merger_fc1_w", "merger_fc1_b", "merger_fc2_w", "merger_fc2_b",
+        ):
+            vit.set_weight(name, TestQwen3_5MultimodalLLM._to_wg(w[name], device, dtype))
+        for b in range(cfg["depth"]):
+            for name in (
+                "norm1_w", "norm1_b", "norm2_w", "norm2_b",
+                "attn_qkv_w", "attn_qkv_b", "attn_proj_w", "attn_proj_b",
+                "mlp_fc1_w", "mlp_fc1_b", "mlp_fc2_w", "mlp_fc2_b",
+            ):
+                vit.set_block_weight(name, b, TestQwen3_5MultimodalLLM._to_wg(w[f"{b}.{name}"], device, dtype))
+
+        # Mix a non-tile-multiple >32 image (6x6=36) and a 2-frame non-square video (2x4x6=48) -> 84 patches -> 21 tokens
+        grid_thw = torch.tensor([[1, 6, 6], [2, 4, 6]], dtype=torch.int64, device=pt_dev)
+        pixel_values = rand(int(grid_thw.prod(dim=1).sum().item()), patch_in_dim, scale=0.5)
+        ref_out = _pt_vision_forward(pixel_values, grid_thw, w, cfg)
+        wg_out = torch.from_dlpack(
+            vit.forward(Tensor.from_dlpack(pixel_values), grid_thw.cpu().reshape(-1).tolist())
+        ).clone()
+        self.assertEqual(tuple(wg_out.shape), tuple(ref_out.shape))
+        self.assertTrue(
+            torch.allclose(wg_out.float(), ref_out.float(), atol=atol, rtol=atol),
+            msg=f"max diff={float((wg_out.float() - ref_out.float()).abs().max())}",
+        )
+
+    def _run_scatter_checks(self, device: DeviceType, dtype: DataType):
+        pt_dtype = torch.float32 if dtype == DataType.F32 else torch.bfloat16
+        pt_dev = "cuda" if device == DeviceType.NVIDIA else "cpu"
+        meta = Qwen3_5Meta()
+        meta.dtype = dtype
+        meta.nlayer = 0
+        meta.hs = 64
+        meta.voc = 32
+        meta.maxseq = 32
+        model = Qwen3_5Model(meta, [], device, 0)
+        in_embed = torch.arange(32 * 64, dtype=torch.float32, device=pt_dev).reshape(32, 64).to(pt_dtype) * 0.01
+        model.set_weight("in_embed", TestQwen3_5MultimodalLLM._to_wg(in_embed, device, dtype))
+
+        img_tok, vid_tok = 9001, 9002
+        token_ids = [1, img_tok, img_tok, 5, vid_tok, vid_tok, vid_tok, 7]
+        img_emb = torch.randn(2, 64, dtype=pt_dtype, device=pt_dev)
+        vid_emb = torch.randn(3, 64, dtype=pt_dtype, device=pt_dev)
+        built = torch.from_dlpack(
+            model.build_multimodal_embeds(
+                token_ids,
+                Tensor.from_dlpack(img_emb),
+                img_tok,
+                Tensor.from_dlpack(vid_emb),
+                vid_tok,
+            )
+        ).clone()
+        expected = torch.stack(
+            [in_embed[1], img_emb[0], img_emb[1], in_embed[5], vid_emb[0], vid_emb[1], vid_emb[2], in_embed[7]],
+            dim=0,
+        )
+        self.assertTrue(torch.equal(built, expected))
+
+    def test_qwen3_5_vision_and_scatter_cpu(self):
+        self._run_vision_checks(DeviceType.CPU, DataType.F32, atol=1e-4)
+        self._run_scatter_checks(DeviceType.CPU, DataType.F32)
+
+    def test_qwen3_5_vision_and_scatter_cuda(self):
+        if RuntimeAPI(DeviceType.NVIDIA).get_device_count() == 0 or not torch.cuda.is_available():
+            self.skipTest("CUDA device unavailable")
+        self._run_vision_checks(DeviceType.NVIDIA, DataType.BF16, atol=3e-2)
+        self._run_scatter_checks(DeviceType.NVIDIA, DataType.BF16)
 
 
 if __name__ == "__main__":
