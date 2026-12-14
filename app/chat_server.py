@@ -1,11 +1,18 @@
 import argparse
+import base64
+import io
 import json
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence
+
+import numpy as np
+from PIL import Image, ImageSequence
 
 try:
     from fastapi import FastAPI, HTTPException
@@ -17,7 +24,7 @@ except ModuleNotFoundError as exc:
         "  pip install fastapi uvicorn pydantic"
     ) from exc
 
-from transformers import AutoTokenizer
+from transformers import AutoProcessor, AutoTokenizer
 
 # Prefer local python package source under repo root.
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +51,7 @@ class ChatCompletionRequest(BaseModel):
     temperature: float = Field(default=1.0, ge=0.0)
     max_tokens: Optional[int] = Field(default=None, ge=1)
     max_new_tokens: Optional[int] = Field(default=None, ge=1)
+    chat_template_kwargs: Optional[Dict[str, Any]] = None
 
 
 def wginfer_device(device_name: str):
@@ -79,6 +87,139 @@ def normalize_messages(raw_messages: Sequence[ChatMessage]) -> List[Dict[str, st
     return [{"role": item.role, "content": parse_message_content(item.content)} for item in raw_messages]
 
 
+_MULTIMODAL_PART_TYPES = {"image_url", "image", "video", "video_url"}
+
+
+def has_multimodal_content(raw_messages: Sequence[ChatMessage]) -> bool:
+    for msg in raw_messages:
+        if isinstance(msg.content, list):
+            for item in msg.content:
+                if isinstance(item, dict) and item.get("type") in _MULTIMODAL_PART_TYPES:
+                    return True
+    return False
+
+
+def _load_media_bytes(url_str: str) -> bytes:
+    src = url_str.strip()
+    if not src:
+        raise ValueError("Empty media source")
+    if src.startswith("data:"):
+        header, sep, payload = src.partition(",")
+        if not sep:
+            raise ValueError("Invalid data URI: missing comma separator")
+        try:
+            if ";base64" in header.lower():
+                return base64.b64decode(payload, validate=True)
+            return urllib.parse.unquote_to_bytes(payload)
+        except Exception as exc:
+            raise ValueError(f"Failed to decode data URI: {exc}") from exc
+    if src.startswith("file://"):
+        parsed = urllib.parse.urlparse(src)
+        local_path = Path(urllib.parse.unquote(parsed.path)).expanduser()
+        if not local_path.is_file():
+            raise ValueError(f"Media file not found: {local_path}")
+        return local_path.read_bytes()
+    if src.startswith(("http://", "https://")):
+        try:
+            with urllib.request.urlopen(src, timeout=15) as resp:
+                return resp.read()
+        except Exception as exc:
+            raise ValueError(f"Failed to fetch media URL: {exc}") from exc
+    local_path = Path(src).expanduser()
+    if not local_path.is_file():
+        raise ValueError(f"Unsupported or missing media source: {src}")
+    return local_path.read_bytes()
+
+
+def _load_pil_image(source: Any) -> Image.Image:
+    if isinstance(source, Image.Image):
+        return source.convert("RGB")
+    if isinstance(source, dict) and "url" in source:
+        source = source["url"]
+    if not isinstance(source, str):
+        raise ValueError(f"Unsupported image source type: {type(source).__name__}")
+    raw_bytes = _load_media_bytes(source)
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            return img.convert("RGB")
+    except Exception as exc:
+        raise ValueError(f"Failed to decode image payload: {exc}") from exc
+
+
+def _resize_frames_to_match(frames: List[Image.Image]) -> np.ndarray:
+    target_size = frames[0].size
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    arrays = []
+    for frame in frames:
+        if frame.size != target_size:
+            frame = frame.resize(target_size, resample=resample)
+        arrays.append(np.asarray(frame, dtype=np.uint8))
+    return np.ascontiguousarray(np.stack(arrays, axis=0), dtype=np.uint8)
+
+
+def _load_video_frames(source: Any) -> np.ndarray:
+    if isinstance(source, np.ndarray):
+        if source.ndim != 4 or source.shape[0] == 0 or source.shape[-1] != 3:
+            raise ValueError(f"Expected non-empty [T, H, W, 3] video array, got shape {tuple(source.shape)}")
+        return np.ascontiguousarray(source, dtype=np.uint8)
+    if isinstance(source, dict) and "url" in source:
+        source = source["url"]
+    if isinstance(source, (list, tuple)):
+        if not source:
+            raise ValueError("Video frame list must not be empty")
+        frames = [_load_pil_image(frame_src) for frame_src in source]
+        return _resize_frames_to_match(frames)
+    if isinstance(source, str):
+        raw_bytes = _load_media_bytes(source)
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                frames = [frame.convert("RGB") for frame in ImageSequence.Iterator(img)]
+        except Exception as exc:
+            raise ValueError(f"Failed to decode animated video payload: {exc}") from exc
+        if not frames:
+            raise ValueError("Decoded video payload contains zero frames")
+        return _resize_frames_to_match(frames)
+    raise ValueError(f"Unsupported video source type: {type(source).__name__}")
+
+
+def normalize_multimodal_messages(raw_messages: Sequence[ChatMessage]) -> List[Dict[str, Any]]:
+    normalized: List[Dict[str, Any]] = []
+    for msg in raw_messages:
+        content = msg.content
+        if isinstance(content, str):
+            parts: List[Dict[str, Any]] = [{"type": "text", "text": content}]
+        elif isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append({"type": "text", "text": item})
+                    continue
+                if not isinstance(item, dict):
+                    raise ValueError(f"Unsupported content item type: {type(item).__name__}")
+                part_type = item.get("type")
+                if part_type == "text":
+                    text = item.get("text", "")
+                    parts.append({"type": "text", "text": "" if text is None else str(text)})
+                elif part_type in ("image_url", "image"):
+                    src = item.get("image_url") if part_type == "image_url" else item.get("image")
+                    if src is None:
+                        raise ValueError(f"Missing `{part_type}` field in image content part")
+                    parts.append({"type": "image", "image": _load_pil_image(src)})
+                elif part_type in ("video", "video_url"):
+                    src = item.get("video_url") if part_type == "video_url" else item.get("video")
+                    if src is None:
+                        raise ValueError(f"Missing `{part_type}` field in video content part")
+                    parts.append({"type": "video", "video": _load_video_frames(src)})
+                else:
+                    raise ValueError(f"Unsupported multimodal content part type: {part_type}")
+        elif content is None:
+            parts = [{"type": "text", "text": ""}]
+        else:
+            parts = [{"type": "text", "text": str(content)}]
+        normalized.append({"role": msg.role, "content": parts})
+    return normalized
+
+
 class ChatEngine:
     def __init__(self, model_path: str, device: str, model_type: str):
         self.model_path = model_path
@@ -88,15 +229,64 @@ class ChatEngine:
         self.model = wginfer.models.create_model(model_type, model_path, wginfer_device(device))
         if hasattr(self.model, "load_weights"):
             self.model.load_weights()
+        self.processor = None
+        if hasattr(self.model, "generate_multimodal") and not getattr(self.model, "text_only", True):
+            self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
         self._infer_lock = threading.Lock()
 
-    def _build_inputs(self, messages: List[Dict[str, str]]) -> List[int]:
-        prompt = self.tokenizer.apply_chat_template(
-            conversation=messages,
-            add_generation_prompt=True,
-            tokenize=False,
+    def supports_multimodal(self) -> bool:
+        return (
+            getattr(self, "processor", None) is not None
+            and hasattr(self.model, "generate_multimodal")
+            and not getattr(self.model, "text_only", False)
         )
+
+    def _build_inputs(
+        self,
+        messages: List[Dict[str, str]],
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> List[int]:
+        kwargs = chat_template_kwargs or {}
+        if kwargs:
+            prompt = self.tokenizer.apply_chat_template(
+                conversation=messages,
+                add_generation_prompt=True,
+                tokenize=False,
+                **kwargs,
+            )
+        else:
+            prompt = self.tokenizer.apply_chat_template(
+                conversation=messages,
+                add_generation_prompt=True,
+                tokenize=False,
+            )
         return self.tokenizer.encode(prompt)
+
+    def _build_multimodal_inputs(
+        self,
+        messages: List[Dict[str, Any]],
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        processor = getattr(self, "processor", None)
+        if not self.supports_multimodal() or processor is None:
+            raise ValueError("Loaded model does not support multimodal inputs.")
+        kwargs = chat_template_kwargs or {}
+        if kwargs:
+            return processor.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+                **kwargs,
+            )
+        return processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
 
     def _finish_reason(self, completion_ids: List[int], max_new_tokens: int) -> str:
         end_token = getattr(getattr(self.model, "meta", None), "end_token", None)
@@ -109,98 +299,168 @@ class ChatEngine:
             return "stop"
         return "length"
 
+    def _stream_decode_tokens(
+        self,
+        token_iter: Iterable[int],
+        prompt_tokens: int,
+        max_new_tokens: int,
+    ) -> Iterable[Dict[str, Any]]:
+        generated_ids: List[int] = []
+        prefix_ids: List[int] = []
+        pending_ids: List[int] = []
+        prefix_text = ""
+
+        for token_id in token_iter:
+            tid = int(token_id)
+            generated_ids.append(tid)
+            pending_ids.append(tid)
+
+            window_text = self.tokenizer.decode(prefix_ids + pending_ids, skip_special_tokens=True)
+            if window_text.endswith("\ufffd"):
+                continue
+
+            if window_text.startswith(prefix_text):
+                delta = window_text[len(prefix_text):]
+            else:
+                # Fallback for rare decode normalization mismatch.
+                delta = self.tokenizer.decode(pending_ids, skip_special_tokens=True)
+
+            prefix_ids = (prefix_ids + pending_ids)[-4:]
+            pending_ids.clear()
+            prefix_text = self.tokenizer.decode(prefix_ids, skip_special_tokens=True)
+
+            if delta:
+                yield {
+                    "delta": delta,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": len(generated_ids),
+                }
+
+        if pending_ids:
+            window_text = self.tokenizer.decode(prefix_ids + pending_ids, skip_special_tokens=True)
+            if window_text.startswith(prefix_text):
+                delta = window_text[len(prefix_text):]
+            else:
+                delta = self.tokenizer.decode(pending_ids, skip_special_tokens=True)
+            if delta:
+                yield {
+                    "delta": delta,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": len(generated_ids),
+                }
+
+        yield {
+            "delta": "",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": len(generated_ids),
+            "finish_reason": self._finish_reason(generated_ids, max_new_tokens),
+        }
+
     def generate(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         max_new_tokens: int,
         top_k: int,
         top_p: float,
         temperature: float,
+        *,
+        is_multimodal: bool = False,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._infer_lock:
-            input_ids = self._build_inputs(messages)
-            out_ids = self.model.generate(
-                input_ids,
-                max_new_tokens=max_new_tokens,
-                top_k=top_k,
-                top_p=top_p,
-                temperature=temperature,
-            )
-        completion_ids = [int(t) for t in out_ids[len(input_ids):]]
+            if is_multimodal:
+                mm_inputs = self._build_multimodal_inputs(
+                    messages, chat_template_kwargs=chat_template_kwargs
+                )
+                input_ids = mm_inputs["input_ids"]
+                prompt_tokens = (
+                    int(input_ids.shape[1])
+                    if hasattr(input_ids, "shape") and len(input_ids.shape) == 2
+                    else len(input_ids)
+                )
+                out_ids = self.model.generate_multimodal(
+                    input_ids,
+                    pixel_values=mm_inputs.get("pixel_values"),
+                    image_grid_thw=mm_inputs.get("image_grid_thw"),
+                    pixel_values_videos=mm_inputs.get("pixel_values_videos"),
+                    video_grid_thw=mm_inputs.get("video_grid_thw"),
+                    mm_token_type_ids=mm_inputs.get("mm_token_type_ids"),
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                )
+            else:
+                input_ids = self._build_inputs(
+                    messages, chat_template_kwargs=chat_template_kwargs
+                )
+                prompt_tokens = len(input_ids)
+                out_ids = self.model.generate(
+                    input_ids,
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                )
+        completion_ids = [int(t) for t in out_ids[prompt_tokens:]]
         completion_text = self.tokenizer.decode(completion_ids, skip_special_tokens=True)
         return {
             "text": completion_text,
-            "prompt_tokens": len(input_ids),
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": len(completion_ids),
             "finish_reason": self._finish_reason(completion_ids, max_new_tokens),
         }
 
     def stream_generate(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         max_new_tokens: int,
         top_k: int,
         top_p: float,
         temperature: float,
+        *,
+        is_multimodal: bool = False,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
         with self._infer_lock:
-            input_ids = self._build_inputs(messages)
-            generated_ids: List[int] = []
-            prefix_ids: List[int] = []
-            pending_ids: List[int] = []
-            prefix_text = ""
+            if is_multimodal:
+                mm_inputs = self._build_multimodal_inputs(
+                    messages, chat_template_kwargs=chat_template_kwargs
+                )
+                input_ids = mm_inputs["input_ids"]
+                prompt_tokens = (
+                    int(input_ids.shape[1])
+                    if hasattr(input_ids, "shape") and len(input_ids.shape) == 2
+                    else len(input_ids)
+                )
+                token_iter = self.model.generate_multimodal_stream(
+                    input_ids,
+                    pixel_values=mm_inputs.get("pixel_values"),
+                    image_grid_thw=mm_inputs.get("image_grid_thw"),
+                    pixel_values_videos=mm_inputs.get("pixel_values_videos"),
+                    video_grid_thw=mm_inputs.get("video_grid_thw"),
+                    mm_token_type_ids=mm_inputs.get("mm_token_type_ids"),
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                )
+            else:
+                input_ids = self._build_inputs(
+                    messages, chat_template_kwargs=chat_template_kwargs
+                )
+                prompt_tokens = len(input_ids)
+                token_iter = self.model.generate_stream(
+                    input_ids,
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                )
 
-            for token_id in self.model.generate_stream(
-                input_ids,
-                max_new_tokens=max_new_tokens,
-                top_k=top_k,
-                top_p=top_p,
-                temperature=temperature,
-            ):
-                tid = int(token_id)
-                generated_ids.append(tid)
-                pending_ids.append(tid)
-
-                window_text = self.tokenizer.decode(prefix_ids + pending_ids, skip_special_tokens=True)
-                if window_text.endswith("\ufffd"):
-                    continue
-
-                if window_text.startswith(prefix_text):
-                    delta = window_text[len(prefix_text):]
-                else:
-                    # Fallback for rare decode normalization mismatch.
-                    delta = self.tokenizer.decode(pending_ids, skip_special_tokens=True)
-
-                prefix_ids = (prefix_ids + pending_ids)[-4:]
-                pending_ids.clear()
-                prefix_text = self.tokenizer.decode(prefix_ids, skip_special_tokens=True)
-
-                if delta:
-                    yield {
-                        "delta": delta,
-                        "prompt_tokens": len(input_ids),
-                        "completion_tokens": len(generated_ids),
-                    }
-
-            if pending_ids:
-                window_text = self.tokenizer.decode(prefix_ids + pending_ids, skip_special_tokens=True)
-                if window_text.startswith(prefix_text):
-                    delta = window_text[len(prefix_text):]
-                else:
-                    delta = self.tokenizer.decode(pending_ids, skip_special_tokens=True)
-                if delta:
-                    yield {
-                        "delta": delta,
-                        "prompt_tokens": len(input_ids),
-                        "completion_tokens": len(generated_ids),
-                    }
-
-            yield {
-                "delta": "",
-                "prompt_tokens": len(input_ids),
-                "completion_tokens": len(generated_ids),
-                "finish_reason": self._finish_reason(generated_ids, max_new_tokens),
-            }
+            yield from self._stream_decode_tokens(
+                token_iter, prompt_tokens=prompt_tokens, max_new_tokens=max_new_tokens
+            )
 
 
 def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
@@ -223,9 +483,34 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
     def health() -> Dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/v1/models")
+    def list_models() -> Dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": served_model_name,
+                    "object": "model",
+                    "owned_by": "wginfer",
+                }
+            ],
+        }
+
     @app.post("/v1/chat/completions")
     def chat_completions(payload: ChatCompletionRequest) -> Any:
-        messages = normalize_messages(payload.messages)
+        is_mm = has_multimodal_content(payload.messages)
+        if is_mm:
+            if not engine.supports_multimodal():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Loaded model does not support multimodal inputs.",
+                )
+            try:
+                messages: List[Dict[str, Any]] = normalize_multimodal_messages(payload.messages)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            messages = normalize_messages(payload.messages)
         max_new_tokens = payload.max_tokens if payload.max_tokens is not None else (
             payload.max_new_tokens if payload.max_new_tokens is not None else 128
         )
@@ -235,13 +520,18 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
         created = int(time.time())
 
         if not payload.stream:
-            result = engine.generate(
-                messages=messages,
-                max_new_tokens=max_new_tokens,
-                top_k=payload.top_k,
-                top_p=payload.top_p,
-                temperature=payload.temperature,
-            )
+            try:
+                result = engine.generate(
+                    messages=messages,
+                    max_new_tokens=max_new_tokens,
+                    top_k=payload.top_k,
+                    top_p=payload.top_p,
+                    temperature=payload.temperature,
+                    is_multimodal=is_mm,
+                    chat_template_kwargs=payload.chat_template_kwargs,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             response_obj = {
                 "id": completion_id,
                 "object": "chat.completion",
@@ -279,6 +569,8 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
                 top_k=payload.top_k,
                 top_p=payload.top_p,
                 temperature=payload.temperature,
+                is_multimodal=is_mm,
+                chat_template_kwargs=payload.chat_template_kwargs,
             ):
                 if "finish_reason" in item:
                     final_info = item
