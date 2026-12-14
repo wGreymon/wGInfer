@@ -1,5 +1,7 @@
+import base64
 import gc
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -198,12 +200,11 @@ class TestChatServer(unittest.TestCase):
         cls.chat_server = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.chat_server)
 
-    def _build_client(self, token_sequence):
-        chat_server = self.chat_server
+    def _make_fake_tokenizer(self):
         token_map = {10: None, 11: "你", 12: "好", 99: ""}
 
         class FakeTokenizer:
-            def apply_chat_template(self, conversation, add_generation_prompt=True, tokenize=False):
+            def apply_chat_template(self, conversation, add_generation_prompt=True, tokenize=False, **kwargs):
                 return "|".join(f"{m['role']}:{m['content']}" for m in conversation)
 
             def encode(self, text):
@@ -227,6 +228,11 @@ class TestChatServer(unittest.TestCase):
                     i += 1
                 return "".join(out)
 
+        return FakeTokenizer()
+
+    def _build_client(self, token_sequence, *, multimodal: bool = False, recorded: list | None = None):
+        chat_server = self.chat_server
+
         class FakeModel:
             def __init__(self):
                 self.meta = SimpleNamespace(end_token=99)
@@ -245,12 +251,91 @@ class TestChatServer(unittest.TestCase):
         engine = chat_server.ChatEngine.__new__(chat_server.ChatEngine)
         engine.model_path = "/tmp/fake-model"
         engine.device_name = "cpu"
-        engine.model_type = "qwen2"
-        engine.tokenizer = FakeTokenizer()
-        engine.model = FakeModel()
+        engine.model_type = "qwen3_5" if multimodal else "qwen2"
+        engine.tokenizer = self._make_fake_tokenizer()
         engine._infer_lock = threading.Lock()
+        engine.processor = None
+
+        if multimodal:
+            class FakeProcessor:
+                def apply_chat_template(
+                    self,
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    **kwargs,
+                ):
+                    obs = []
+                    has_img = False
+                    has_vid = False
+                    for msg in messages:
+                        for part in msg.get("content", []):
+                            if isinstance(part, dict) and part.get("type") == "image":
+                                has_img = True
+                                obs.append(("image", part["image"].size))
+                            elif isinstance(part, dict) and part.get("type") == "video":
+                                has_vid = True
+                                vid = part["video"]
+                                obs.append(("video", tuple(vid.shape), str(vid.dtype)))
+                    if recorded is not None:
+                        recorded.append(obs)
+                    out = {
+                        "input_ids": torch.tensor([[1, 2, 3, 4]], dtype=torch.int64),
+                        "mm_token_type_ids": torch.tensor([[0, 1, 0, 0]], dtype=torch.int64),
+                    }
+                    if has_img:
+                        out["pixel_values"] = torch.zeros((4, 1536), dtype=torch.float32)
+                        out["image_grid_thw"] = torch.tensor([[1, 4, 4]], dtype=torch.int64)
+                    if has_vid:
+                        out["pixel_values_videos"] = torch.zeros((4, 1536), dtype=torch.float32)
+                        out["video_grid_thw"] = torch.tensor([[2, 2, 4]], dtype=torch.int64)
+                    return out
+
+            class FakeMultimodalModel(FakeModel):
+                def __init__(self):
+                    super().__init__()
+                    self.text_only = False
+
+                def generate_multimodal_stream(
+                    self,
+                    input_ids,
+                    pixel_values=None,
+                    image_grid_thw=None,
+                    pixel_values_videos=None,
+                    video_grid_thw=None,
+                    mm_token_type_ids=None,
+                    max_new_tokens=128,
+                    top_k=1,
+                    top_p=1.0,
+                    temperature=1.0,
+                ):
+                    for tok in token_sequence[:max_new_tokens]:
+                        yield tok
+                        if tok == self.meta.end_token:
+                            break
+
+                def generate_multimodal(self, input_ids, **kwargs):
+                    prompt = [int(x) for x in input_ids[0].tolist()]
+                    return prompt + list(self.generate_multimodal_stream(input_ids, **kwargs))
+
+            engine.processor = FakeProcessor()
+            engine.model = FakeMultimodalModel()
+        else:
+            engine.model = FakeModel()
+
         app = chat_server.create_app(engine, served_model_name="wginfer-test")
         return TestClient(app)
+
+    @staticmethod
+    def _png_data_uri(width: int = 16, height: int = 16, color=(200, 40, 40)) -> str:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (width, height), color).save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/png;base64,{b64}"
 
     def test_health_and_validation(self):
         client = self._build_client([12, 99])
@@ -328,6 +413,99 @@ class TestChatServer(unittest.TestCase):
             if ev.get("choices") and ev["choices"][0]["finish_reason"] is not None
         ]
         self.assertEqual(finish_len, ["length"])
+
+    def test_models_endpoint_and_text_only_rejects_multimodal(self):
+        client = self._build_client([12, 99])
+        models_resp = client.get("/v1/models")
+        self.assertEqual(models_resp.status_code, 200)
+        models_body = models_resp.json()
+        self.assertEqual(models_body["object"], "list")
+        self.assertEqual(models_body["data"][0]["id"], "wginfer-test")
+
+        uri = self._png_data_uri(16, 16)
+        for stream_flag in (False, True):
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": uri}},
+                                {"type": "text", "text": "describe"},
+                            ],
+                        }
+                    ],
+                    "stream": stream_flag,
+                },
+            )
+            self.assertEqual(resp.status_code, 400, msg=f"stream={stream_flag}: {resp.text}")
+
+    def test_multimodal_image_and_video_completions(self):
+        recorded = []
+        client = self._build_client([10, 11, 12, 99], multimodal=True, recorded=recorded)
+        uri = self._png_data_uri(16, 16)
+
+        # 1. Non-streaming OpenAI image_url completion
+        img_payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": uri}},
+                        {"type": "text", "text": "what color?"},
+                    ],
+                }
+            ],
+            "max_tokens": 8,
+            "stream": False,
+        }
+        resp = client.post("/v1/chat/completions", json=img_payload)
+        self.assertEqual(resp.status_code, 200, msg=resp.text)
+        body = resp.json()
+        self.assertEqual(recorded[-1], [("image", (16, 16))])
+        self.assertEqual(body["choices"][0]["message"]["content"], "你好")
+        self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(body["usage"], {"prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8})
+
+        # 2. Streaming OpenAI image_url completion
+        img_payload["stream"] = True
+        with client.stream("POST", "/v1/chat/completions", json=img_payload) as sresp:
+            self.assertEqual(sresp.status_code, 200)
+            lines = [line for line in sresp.iter_lines() if line]
+        self.assertEqual(lines[-1], "data: [DONE]")
+        events = [json.loads(line[6:]) for line in lines[:-1] if line.startswith("data: ")]
+        deltas = [
+            ev["choices"][0]["delta"].get("content", "")
+            for ev in events
+            if ev.get("choices") and "content" in ev["choices"][0]["delta"]
+        ]
+        self.assertEqual("".join(deltas), "你好")
+        finish_reasons = [
+            ev["choices"][0]["finish_reason"]
+            for ev in events
+            if ev.get("choices") and ev["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(finish_reasons, ["stop"])
+
+        # 3. Non-streaming 2-frame video completion
+        vid_payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "video", "video": [uri, uri]},
+                        {"type": "text", "text": "describe motion"},
+                    ],
+                }
+            ],
+            "max_tokens": 8,
+            "stream": False,
+        }
+        vresp = client.post("/v1/chat/completions", json=vid_payload)
+        self.assertEqual(vresp.status_code, 200, msg=vresp.text)
+        self.assertEqual(recorded[-1], [("video", (2, 16, 16, 3), "uint8")])
+        self.assertEqual(vresp.json()["choices"][0]["message"]["content"], "你好")
 
 
 def _pt_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
