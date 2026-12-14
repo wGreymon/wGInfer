@@ -22,7 +22,12 @@ from wginfer._wginfer.models import (
     Qwen3_5VisionModel,
 )
 from wginfer.core import DataType, DeviceType, Ops, RuntimeAPI, Tensor
-from wginfer.models.qwen3_5 import load_qwen3_5_weight_index, parse_qwen3_5_text_meta
+from wginfer.models.qwen3_5 import (
+    compute_qwen3_5_rope_index,
+    load_qwen3_5_weight_index,
+    parse_qwen3_5_text_meta,
+    parse_qwen3_5_vision_meta,
+)
 
 if __package__:
     from . import test_benchmark_infer
@@ -945,6 +950,117 @@ class TestQwen3_5VisionModel(unittest.TestCase):
             self.skipTest("CUDA device unavailable")
         self._run_vision_checks(DeviceType.NVIDIA, DataType.BF16, atol=3e-2)
         self._run_scatter_checks(DeviceType.NVIDIA, DataType.BF16)
+
+
+class TestQwen3_5MultimodalPython(unittest.TestCase):
+    def test_parse_qwen3_5_vision_meta(self):
+        self.assertIsNone(parse_qwen3_5_vision_meta({"text_config": {"hidden_size": 2048}}))
+        self.assertIsNone(parse_qwen3_5_vision_meta({"vision_config": {"hidden_size": 1024}}))
+
+        raw_config = {
+            "image_token_id": 248056,
+            "video_token_id": 248057,
+            "vision_config": {
+                "depth": 24,
+                "hidden_size": 1024,
+                "intermediate_size": 4096,
+                "num_heads": 16,
+                "in_channels": 3,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "out_hidden_size": 2048,
+                "num_position_embeddings": 2304,
+                "layer_norm_eps": 1e-6,
+                "rope_parameters": {"rope_theta": 10000.0},
+            },
+        }
+        vmeta = parse_qwen3_5_vision_meta(raw_config)
+        self.assertIsNotNone(vmeta)
+        self.assertEqual(vmeta.dtype, DataType.BF16)
+        self.assertEqual(vmeta.depth, 24)
+        self.assertEqual(vmeta.hidden_size, 1024)
+        self.assertEqual(vmeta.intermediate_size, 4096)
+        self.assertEqual(vmeta.num_heads, 16)
+        self.assertEqual(vmeta.in_channels, 3)
+        self.assertEqual(vmeta.patch_size, 16)
+        self.assertEqual(vmeta.temporal_patch_size, 2)
+        self.assertEqual(vmeta.spatial_merge_size, 2)
+        self.assertEqual(vmeta.out_hidden_size, 2048)
+        self.assertEqual(vmeta.num_position_embeddings, 2304)
+        self.assertAlmostEqual(vmeta.layer_norm_eps, 1e-6)
+        self.assertAlmostEqual(vmeta.rope_theta, 10000.0)
+        self.assertEqual(vmeta.image_token_id, 248056)
+        self.assertEqual(vmeta.video_token_id, 248057)
+
+    def test_compute_qwen3_5_rope_index(self):
+        # Pure text
+        flat_pos, rope_delta = compute_qwen3_5_rope_index([10, 11, 12, 13])
+        self.assertEqual(flat_pos, [0, 1, 2, 3] * 3)
+        self.assertEqual(rope_delta, 0)
+
+        # Single non-square image
+        flat_pos, rope_delta = compute_qwen3_5_rope_index(
+            [1, 2] + [248056] * 6 + [3, 4],
+            image_grid_thw=[(1, 4, 6)],
+            spatial_merge_size=2,
+        )
+        self.assertEqual(
+            flat_pos,
+            [0, 1, 2, 2, 2, 2, 2, 2, 5, 6]
+            + [0, 1, 2, 2, 2, 3, 3, 3, 5, 6]
+            + [0, 1, 2, 3, 4, 2, 3, 4, 5, 6],
+        )
+        self.assertEqual(rope_delta, -3)
+
+        # Multi-image interleaved
+        flat_pos, rope_delta = compute_qwen3_5_rope_index(
+            [10] + [248056] * 4 + [20, 21] + [248056] * 3 + [30],
+            image_grid_thw=[(1, 4, 4), (1, 2, 6)],
+            spatial_merge_size=2,
+        )
+        self.assertEqual(
+            flat_pos,
+            [0, 1, 1, 1, 1, 3, 4, 5, 5, 5, 8]
+            + [0, 1, 1, 2, 2, 3, 4, 5, 5, 5, 8]
+            + [0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
+        self.assertEqual(rope_delta, -2)
+
+        # Multi-frame timestamped video
+        flat_pos, rope_delta = compute_qwen3_5_rope_index(
+            [100] + [248057] * 6 + [101, 102] + [248057] * 6 + [103],
+            video_grid_thw=[(2, 4, 6)],
+            spatial_merge_size=2,
+        )
+        self.assertEqual(
+            flat_pos,
+            [0, 1, 1, 1, 1, 1, 1, 4, 5, 6, 6, 6, 6, 6, 6, 9]
+            + [0, 1, 1, 1, 2, 2, 2, 4, 5, 6, 6, 6, 7, 7, 7, 9]
+            + [0, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 8, 6, 7, 8, 9],
+        )
+        self.assertEqual(rope_delta, -6)
+
+        # Mixed image + video
+        flat_pos, rope_delta = compute_qwen3_5_rope_index(
+            [1] + [248056] * 4 + [2] + [248057] * 2 + [3] + [248057] * 2 + [4],
+            image_grid_thw=[(1, 4, 4)],
+            video_grid_thw=[(2, 2, 4)],
+            spatial_merge_size=2,
+        )
+        self.assertEqual(
+            flat_pos,
+            [0, 1, 1, 1, 1, 3, 4, 4, 6, 7, 7, 9]
+            + [0, 1, 1, 2, 2, 3, 4, 4, 6, 7, 7, 9]
+            + [0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        )
+        self.assertEqual(rope_delta, -2)
+
+        # Validation error checks
+        with self.assertRaises(ValueError):
+            compute_qwen3_5_rope_index([248056, 248056], image_grid_thw=[(1, 4, 4)])
+        with self.assertRaises(ValueError):
+            compute_qwen3_5_rope_index([1, 2], image_grid_thw=[(1, 4, 4)])
 
 
 if __name__ == "__main__":
