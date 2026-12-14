@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 
 #include "models/qwen3_5/model.hpp"
+#include "models/qwen3_5/vision_model.hpp"
 
 #include <memory>
 #include <optional>
@@ -117,8 +118,64 @@ public:
             inputs_embeds->tensor(), pos_ptr, pos_len, rope_delta, top_k, top_p, temperature);
     }
 
+    std::shared_ptr<PyTensor> build_multimodal_embeds(
+        const std::vector<int64_t> &token_ids,
+        const std::shared_ptr<PyTensor> &image_embeds,
+        int64_t image_token_id,
+        const std::shared_ptr<PyTensor> &video_embeds,
+        int64_t video_token_id) const {
+        return std::make_shared<PyTensor>(model_->buildMultimodalEmbeds(
+            token_ids.data(),
+            token_ids.size(),
+            image_embeds ? image_embeds->tensor() : nullptr,
+            image_token_id,
+            video_embeds ? video_embeds->tensor() : nullptr,
+            video_token_id));
+    }
+
 private:
     std::unique_ptr<qwen3_5::Model> model_;
+};
+
+class PyQwen3_5VisionModel {
+public:
+    PyQwen3_5VisionModel(const qwen3_5::VisionMeta &meta, wginferDeviceType_t device, int device_id)
+        : model_(std::make_unique<qwen3_5::VisionModel>(meta, device, device_id)) {
+    }
+
+    const qwen3_5::VisionMeta &meta() const {
+        return model_->meta();
+    }
+
+    void set_weight(const std::string &name, const std::shared_ptr<PyTensor> &tensor) {
+        if (!tensor) {
+            throw std::invalid_argument("tensor must not be None");
+        }
+        model_->setWeight(name, tensor->tensor());
+    }
+
+    void set_block_weight(const std::string &name, size_t block_idx, const std::shared_ptr<PyTensor> &tensor) {
+        if (!tensor) {
+            throw std::invalid_argument("tensor must not be None");
+        }
+        model_->setBlockWeight(name, block_idx, tensor->tensor());
+    }
+
+    std::shared_ptr<PyTensor> forward(
+        const std::shared_ptr<PyTensor> &pixel_values,
+        const std::vector<int64_t> &grid_thw) {
+        if (!pixel_values) {
+            throw std::invalid_argument("pixel_values must not be None");
+        }
+        if (grid_thw.empty() || grid_thw.size() % 3 != 0) {
+            throw std::invalid_argument("grid_thw must be a flat list with length divisible by 3");
+        }
+        return std::make_shared<PyTensor>(
+            model_->forward(pixel_values->tensor(), grid_thw.data(), grid_thw.size() / 3));
+    }
+
+private:
+    std::unique_ptr<qwen3_5::VisionModel> model_;
 };
 
 } // namespace
@@ -195,6 +252,47 @@ void bind_qwen3_5(py::module_ &m) {
             py::arg("top_k") = 1,
             py::arg("top_p") = 1.0f,
             py::arg("temperature") = 1.0f,
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "build_multimodal_embeds",
+            &PyQwen3_5Model::build_multimodal_embeds,
+            py::arg("token_ids"),
+            py::arg("image_embeds") = py::none(),
+            py::arg("image_token_id") = -1,
+            py::arg("video_embeds") = py::none(),
+            py::arg("video_token_id") = -1,
+            py::call_guard<py::gil_scoped_release>());
+
+    py::class_<qwen3_5::VisionMeta>(m, "Qwen3_5VisionMeta")
+        .def(py::init<>())
+        .def_readwrite("dtype", &qwen3_5::VisionMeta::dtype)
+        .def_readwrite("depth", &qwen3_5::VisionMeta::depth)
+        .def_readwrite("hidden_size", &qwen3_5::VisionMeta::hidden_size)
+        .def_readwrite("intermediate_size", &qwen3_5::VisionMeta::intermediate_size)
+        .def_readwrite("num_heads", &qwen3_5::VisionMeta::num_heads)
+        .def_readwrite("in_channels", &qwen3_5::VisionMeta::in_channels)
+        .def_readwrite("patch_size", &qwen3_5::VisionMeta::patch_size)
+        .def_readwrite("temporal_patch_size", &qwen3_5::VisionMeta::temporal_patch_size)
+        .def_readwrite("spatial_merge_size", &qwen3_5::VisionMeta::spatial_merge_size)
+        .def_readwrite("out_hidden_size", &qwen3_5::VisionMeta::out_hidden_size)
+        .def_readwrite("num_position_embeddings", &qwen3_5::VisionMeta::num_position_embeddings)
+        .def_readwrite("layer_norm_eps", &qwen3_5::VisionMeta::layer_norm_eps)
+        .def_readwrite("rope_theta", &qwen3_5::VisionMeta::rope_theta);
+
+    py::class_<PyQwen3_5VisionModel>(m, "Qwen3_5VisionModel")
+        .def(
+            py::init<const qwen3_5::VisionMeta &, wginferDeviceType_t, int>(),
+            py::arg("meta"),
+            py::arg("device"),
+            py::arg("device_id") = 0)
+        .def("meta", &PyQwen3_5VisionModel::meta, py::return_value_policy::reference_internal)
+        .def("set_weight", &PyQwen3_5VisionModel::set_weight, py::arg("name"), py::arg("tensor").none(false))
+        .def("set_block_weight", &PyQwen3_5VisionModel::set_block_weight, py::arg("name"), py::arg("block_idx"), py::arg("tensor").none(false))
+        .def(
+            "forward",
+            &PyQwen3_5VisionModel::forward,
+            py::arg("pixel_values").none(false),
+            py::arg("grid_thw"),
             py::call_guard<py::gil_scoped_release>());
 }
 

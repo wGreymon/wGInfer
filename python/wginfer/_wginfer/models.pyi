@@ -130,3 +130,41 @@ class Qwen3_5Model:
         top_p: float = 1.0,
         temperature: float = 1.0,
     ) -> int: ...
+    def build_multimodal_embeds(
+        self,
+        token_ids: Sequence[int],
+        image_embeds: Tensor | None = None,
+        image_token_id: int = -1,
+        video_embeds: Tensor | None = None,
+        video_token_id: int = -1,
+    ) -> Tensor: ...
+
+
+class Qwen3_5VisionMeta:
+    dtype: DataType
+    depth: int
+    hidden_size: int
+    intermediate_size: int
+    num_heads: int
+    in_channels: int
+    patch_size: int
+    temporal_patch_size: int
+    spatial_merge_size: int
+    out_hidden_size: int
+    num_position_embeddings: int
+    layer_norm_eps: float
+    rope_theta: float
+    def __init__(self) -> None: ...
+
+
+class Qwen3_5VisionModel:
+    def __init__(
+        self,
+        meta: Qwen3_5VisionMeta,
+        device: DeviceType,
+        device_id: int = 0,
+    ) -> None: ...
+    def meta(self) -> Qwen3_5VisionMeta: ...
+    def set_weight(self, name: str, tensor: Tensor) -> None: ...
+    def set_block_weight(self, name: str, block_idx: int, tensor: Tensor) -> None: ...
+    def forward(self, pixel_values: Tensor, grid_thw: Sequence[int]) -> Tensor: ...
