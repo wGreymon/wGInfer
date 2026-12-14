@@ -42,6 +42,7 @@ struct DecodeStepMeta {
     int64_t token_id;
     size_t start_pos;
     size_t total_len;
+    int64_t rope_pos;
 };
 
 template <typename T>
@@ -54,14 +55,14 @@ __global__ void decode_entry_embed_rms_norm_kernel(
     const T *__restrict__ norm_w,
     size_t hs,
     float eps) {
-    static_assert(sizeof(DecodeStepMeta) == 3 * sizeof(uint64_t));
+    static_assert(sizeof(DecodeStepMeta) == 4 * sizeof(uint64_t));
     constexpr int kBlock = 256;
     const int tid = static_cast<int>(threadIdx.x);
 
     __shared__ int64_t s_token_id;
 
     if (meta_src != nullptr) {
-        if (tid < 3) {
+        if (tid < 4) {
             reinterpret_cast<uint64_t *>(meta_dst)[tid] =
                 reinterpret_cast<const uint64_t *>(meta_src)[tid];
         }
@@ -239,6 +240,7 @@ public:
         const std::vector<tensor_t> &linear_qkv_history_gpu,
         int64_t token_id,
         size_t start_pos,
+        int64_t rope_pos,
         bool &need_sync_from_default) override {
         if (cuda_graph_disabled()) {
             return std::nullopt;
@@ -286,6 +288,7 @@ public:
         _h_meta->token_id = token_id;
         _h_meta->start_pos = start_pos;
         _h_meta->total_len = total_len;
+        _h_meta->rope_pos = rope_pos;
         std::atomic_thread_fence(std::memory_order_release);
 
         const auto wginfer_stream = reinterpret_cast<wginferStream_t>(_stream);
@@ -937,6 +940,7 @@ private:
                     meta.dh,
                     rotary_dim,
                     &d_meta->start_pos,
+                    &d_meta->rope_pos,
                     meta.epsilon,
                     meta.theta,
                     stream);

@@ -33,6 +33,7 @@ public:
         const std::vector<tensor_t> &linear_qkv_history_gpu,
         int64_t token_id,
         size_t start_pos,
+        int64_t rope_pos,
         bool &need_sync_from_default) = 0;
 
     virtual void invalidate() = 0;

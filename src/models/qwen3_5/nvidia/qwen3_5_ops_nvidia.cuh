@@ -3,6 +3,7 @@
 #include "wginfer.h"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace wginfer::models::qwen3_5::nvidia {
 
@@ -32,10 +33,16 @@ void full_attn_prep(
     size_t nkvh,
     size_t dh,
     size_t rotary_dim,
-    size_t start_pos,
+    size_t kv_start_pos,
+    int64_t rope_start_pos,
     float eps,
     float theta,
     size_t packed_qkv_stride = 0,
+    const int64_t *mrope_pos_ids = nullptr,
+    size_t mrope_section_t = 0,
+    size_t mrope_section_h = 0,
+    size_t mrope_section_w = 0,
+    bool mrope_interleaved = true,
     wginferStream_t stream = nullptr);
 
 void full_attn_prep_decode_device(
@@ -54,6 +61,7 @@ void full_attn_prep_decode_device(
     size_t dh,
     size_t rotary_dim,
     const size_t *start_pos_ptr,
+    const int64_t *rope_pos_ptr,
     float eps,
     float theta,
     wginferStream_t stream = nullptr);

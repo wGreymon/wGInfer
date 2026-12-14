@@ -24,6 +24,111 @@ bool is_supported_layer_type(LayerType layer_type) {
     return layer_type == LayerType::LinearAttention || layer_type == LayerType::FullAttention;
 }
 
+size_t mrope_dim_for_freq(
+    size_t j,
+    size_t sec_t,
+    size_t sec_h,
+    size_t sec_w,
+    bool interleaved) {
+    if (interleaved) {
+        const size_t mod = j % 3;
+        if (mod == 1 && j < sec_h * 3) {
+            return 1;
+        }
+        if (mod == 2 && j < sec_w * 3) {
+            return 2;
+        }
+        return 0;
+    }
+    if (j < sec_t) {
+        return 0;
+    }
+    if (j < sec_t + sec_h) {
+        return 1;
+    }
+    return 2;
+}
+
+template <typename T>
+void apply_mrope_partial_cpu_impl(
+    T *out,
+    const T *in,
+    const int64_t *pos_3d,
+    size_t seqlen,
+    size_t nhead,
+    size_t head_dim,
+    size_t rotary_dim,
+    float theta,
+    size_t sec_t,
+    size_t sec_h,
+    size_t sec_w,
+    bool interleaved) {
+    const size_t half = rotary_dim / 2;
+    const size_t total = seqlen * nhead;
+    for (size_t idx = 0; idx < total; ++idx) {
+        const size_t seq = idx / nhead;
+        const size_t base = idx * head_dim;
+        const float pos_t = static_cast<float>(pos_3d[seq]);
+        const float pos_h = static_cast<float>(pos_3d[seqlen + seq]);
+        const float pos_w = static_cast<float>(pos_3d[2 * seqlen + seq]);
+        for (size_t j = 0; j < half; ++j) {
+            const size_t dim_idx = mrope_dim_for_freq(j, sec_t, sec_h, sec_w, interleaved);
+            const float pos = (dim_idx == 1) ? pos_h : ((dim_idx == 2) ? pos_w : pos_t);
+            const float exponent = (2.0f * static_cast<float>(j)) / static_cast<float>(rotary_dim);
+            const float phi = pos / std::pow(theta, exponent);
+            const float sinv = std::sin(phi);
+            const float cosv = std::cos(phi);
+            const float a = wginfer::utils::cast<float>(in[base + j]);
+            const float b = wginfer::utils::cast<float>(in[base + j + half]);
+            out[base + j] = wginfer::utils::cast<T>(a * cosv - b * sinv);
+            out[base + j + half] = wginfer::utils::cast<T>(b * cosv + a * sinv);
+        }
+        for (size_t j = rotary_dim; j < head_dim; ++j) {
+            out[base + j] = in[base + j];
+        }
+    }
+}
+
+void apply_mrope_partial_cpu(
+    tensor_t out,
+    tensor_t in,
+    const int64_t *pos_3d,
+    size_t seqlen,
+    size_t nhead,
+    size_t head_dim,
+    size_t rotary_dim,
+    float theta,
+    size_t sec_t,
+    size_t sec_h,
+    size_t sec_w,
+    bool interleaved) {
+    switch (in->dtype()) {
+    case WGINFER_DTYPE_F32:
+        apply_mrope_partial_cpu_impl(
+            reinterpret_cast<float *>(out->data()),
+            reinterpret_cast<const float *>(in->data()),
+            pos_3d, seqlen, nhead, head_dim, rotary_dim, theta,
+            sec_t, sec_h, sec_w, interleaved);
+        break;
+    case WGINFER_DTYPE_F16:
+        apply_mrope_partial_cpu_impl(
+            reinterpret_cast<wginfer::fp16_t *>(out->data()),
+            reinterpret_cast<const wginfer::fp16_t *>(in->data()),
+            pos_3d, seqlen, nhead, head_dim, rotary_dim, theta,
+            sec_t, sec_h, sec_w, interleaved);
+        break;
+    case WGINFER_DTYPE_BF16:
+        apply_mrope_partial_cpu_impl(
+            reinterpret_cast<wginfer::bf16_t *>(out->data()),
+            reinterpret_cast<const wginfer::bf16_t *>(in->data()),
+            pos_3d, seqlen, nhead, head_dim, rotary_dim, theta,
+            sec_t, sec_h, sec_w, interleaved);
+        break;
+    default:
+        EXCEPTION_UNSUPPORTED_DATATYPE(in->dtype());
+    }
+}
+
 } // namespace
 
 Model::Model(
@@ -36,6 +141,7 @@ Model::Model(
       _device_type(device_type),
       _device_id(device_id),
       _cache_len(0),
+      _rope_delta(0),
       _full_k_cache(meta.nlayer),
       _full_v_cache(meta.nlayer),
       _full_cache_capacity(meta.nlayer, 0),
@@ -257,10 +363,19 @@ void Model::setLayerWeight(const std::string &name, size_t layer_idx, tensor_t t
 
 void Model::reset_cache() {
     _cache_len = 0;
+    _rope_delta = 0;
     _graph_needs_sync_from_default = true;
     for (size_t i = 0; i < _meta.nlayer; ++i) {
         _linear_qkv_history_rows[i] = 0;
     }
+}
+
+size_t Model::cacheLen() const {
+    return _cache_len;
+}
+
+int64_t Model::ropeDelta() const {
+    return _rope_delta;
 }
 
 Model::~Model() {
@@ -277,6 +392,23 @@ tensor_t Model::forwardLogits(const int64_t *token_ids, size_t ntoken) {
     reset_cache();
     tensor_t logits = prefillLogits(token_ids, ntoken, ntoken);
     _cache_len = ntoken;
+    _rope_delta = 0;
+    return logits;
+}
+
+tensor_t Model::forwardLogitsEmbeds(
+    tensor_t inputs_embeds,
+    const int64_t *position_ids_3d,
+    size_t position_ids_len,
+    int64_t rope_delta) {
+    reset_cache();
+    tensor_t logits = prefillLogitsEmbeds(
+        inputs_embeds,
+        inputs_embeds ? inputs_embeds->shape()[0] : 0,
+        position_ids_3d,
+        position_ids_len);
+    _cache_len = inputs_embeds->shape()[0];
+    _rope_delta = rope_delta;
     return logits;
 }
 
@@ -785,7 +917,12 @@ tensor_t Model::decodeLinearAttentionLayer(tensor_t x_norm, size_t layer_idx) {
     return attn_proj;
 }
 
-tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos) {
+tensor_t Model::prefillFullAttentionLayer(
+    tensor_t x_norm,
+    size_t layer_idx,
+    size_t start_pos,
+    const int64_t *mrope_pos_host,
+    const int64_t *mrope_pos_dev) {
     const size_t seqlen = x_norm->shape()[0];
     const size_t rotary_dim = static_cast<size_t>(_meta.dh * _meta.partial_rotary_factor) & ~1ULL;
 
@@ -836,9 +973,15 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
             _meta.dh,
             rotary_dim,
             start_pos,
+            static_cast<int64_t>(start_pos),
             _meta.epsilon,
             _meta.theta,
-            packed_stride);
+            packed_stride,
+            mrope_pos_dev,
+            _meta.mrope_section_t,
+            _meta.mrope_section_h,
+            _meta.mrope_section_w,
+            _meta.mrope_interleaved);
         k = _full_k_cache[layer_idx]->slice(0, 0, start_pos + seqlen);
         v = _full_v_cache[layer_idx]->slice(0, 0, start_pos + seqlen);
     } else
@@ -869,14 +1012,25 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
         q = q_norm->view({seqlen, _meta.nh, _meta.dh});
         k = k_norm->view({seqlen, _meta.nkvh, _meta.dh});
         if (rotary_dim > 0) {
-            tensor_t pos_ids = makeTensor({seqlen}, WGINFER_DTYPE_I64);
-            std::vector<int64_t> host_pos(seqlen);
-            for (size_t i = 0; i < seqlen; ++i) host_pos[i] = static_cast<int64_t>(start_pos + i);
-            pos_ids->load(host_pos.data());
             tensor_t q_rope = makeTensor({seqlen, _meta.nh, _meta.dh}, _meta.dtype);
             tensor_t k_rope = makeTensor({seqlen, _meta.nkvh, _meta.dh}, _meta.dtype);
-            ops::rope_partial(q_rope, q, pos_ids, _meta.theta, rotary_dim);
-            ops::rope_partial(k_rope, k, pos_ids, _meta.theta, rotary_dim);
+            if (mrope_pos_host != nullptr) {
+                apply_mrope_partial_cpu(
+                    q_rope, q, mrope_pos_host, seqlen, _meta.nh, _meta.dh, rotary_dim,
+                    _meta.theta, _meta.mrope_section_t, _meta.mrope_section_h,
+                    _meta.mrope_section_w, _meta.mrope_interleaved);
+                apply_mrope_partial_cpu(
+                    k_rope, k, mrope_pos_host, seqlen, _meta.nkvh, _meta.dh, rotary_dim,
+                    _meta.theta, _meta.mrope_section_t, _meta.mrope_section_h,
+                    _meta.mrope_section_w, _meta.mrope_interleaved);
+            } else {
+                tensor_t pos_ids = makeTensor({seqlen}, WGINFER_DTYPE_I64);
+                std::vector<int64_t> host_pos(seqlen);
+                for (size_t i = 0; i < seqlen; ++i) host_pos[i] = static_cast<int64_t>(start_pos + i);
+                pos_ids->load(host_pos.data());
+                ops::rope_partial(q_rope, q, pos_ids, _meta.theta, rotary_dim);
+                ops::rope_partial(k_rope, k, pos_ids, _meta.theta, rotary_dim);
+            }
             q = q_rope;
             k = k_rope;
         }
@@ -897,7 +1051,11 @@ tensor_t Model::prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, siz
     return attn_proj;
 }
 
-tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos) {
+tensor_t Model::decodeFullAttentionLayer(
+    tensor_t x_norm,
+    size_t layer_idx,
+    size_t start_pos,
+    int64_t rope_pos) {
     const size_t rotary_dim = static_cast<size_t>(_meta.dh * _meta.partial_rotary_factor) & ~1ULL;
 
     tensor_t q, gate;
@@ -947,6 +1105,7 @@ tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size
             _meta.dh,
             rotary_dim,
             start_pos,
+            rope_pos,
             _meta.epsilon,
             _meta.theta,
             packed_stride);
@@ -976,8 +1135,7 @@ tensor_t Model::decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size
 
         if (rotary_dim > 0) {
             tensor_t pos_ids = makeTensor({1}, WGINFER_DTYPE_I64);
-            int64_t host_pos = static_cast<int64_t>(start_pos);
-            pos_ids->load(&host_pos);
+            pos_ids->load(&rope_pos);
             tensor_t q_rope = makeTensor({1, _meta.nh, _meta.dh}, _meta.dtype);
             tensor_t k_rope = makeTensor({1, _meta.nkvh, _meta.dh}, _meta.dtype);
             ops::rope_partial(q_rope, q, pos_ids, _meta.theta, rotary_dim);
@@ -1050,17 +1208,32 @@ void Model::runMLPBlock(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t ou
     }
 }
 
-tensor_t Model::prefillLogits(const int64_t *token_ids, size_t ntoken, size_t output_rows) {
-    _graph_needs_sync_from_default = true;
-    tensor_t input_ids = scratch(_buf_input_ids, {ntoken}, WGINFER_DTYPE_I64);
-    input_ids->load(token_ids);
-    tensor_t x = scratch(_buf_x, {ntoken, _meta.hs}, _meta.dtype);
-    ops::embedding(x, input_ids, _weights.in_embed);
+tensor_t Model::prefillLogitsFromHidden(
+    tensor_t x,
+    size_t ntoken,
+    size_t output_rows,
+    const int64_t *mrope_pos_host,
+    size_t mrope_pos_len) {
+    CHECK_ARGUMENT(
+        mrope_pos_host != nullptr || mrope_pos_len == 0,
+        "Qwen3.5 3D position_ids pointer must not be null when length is non-zero");
+    const int64_t *mrope_pos_dev = nullptr;
+    if (mrope_pos_host != nullptr) {
+        CHECK_ARGUMENT(mrope_pos_len == 3 * ntoken, "Qwen3.5 3D position_ids must have length 3 * seqlen");
+#ifdef ENABLE_NVIDIA_API
+        if (_device_type == WGINFER_DEVICE_NVIDIA) {
+            wginfer::core::context().setDevice(_device_type, _device_id);
+            tensor_t mrope_pos = scratch(_buf_mrope_pos, {3, ntoken}, WGINFER_DTYPE_I64);
+            mrope_pos->load(mrope_pos_host);
+            mrope_pos_dev = reinterpret_cast<const int64_t *>(mrope_pos->data());
+        }
+#endif
+    }
     tensor_t x_norm = scratch(_buf_x_norm, {ntoken, _meta.hs}, _meta.dtype);
     if (_meta.nlayer > 0) {
         ops::rms_norm(x_norm, x, _weights.attn_norm_w[0], _meta.epsilon);
         for (size_t i = 0; i < _meta.nlayer; ++i) {
-            prefillDecoderLayer(x, x_norm, i, 0, output_rows);
+            prefillDecoderLayer(x, x_norm, i, 0, output_rows, mrope_pos_host, mrope_pos_dev);
         }
     } else {
         auto hidden = output_rows < ntoken ? x->slice(0, ntoken - output_rows, ntoken) : x;
@@ -1070,18 +1243,64 @@ tensor_t Model::prefillLogits(const int64_t *token_ids, size_t ntoken, size_t ou
     return finalLogitsFromHidden(x_norm, ntoken, output_rows);
 }
 
-void Model::prefillDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t start_pos, size_t output_rows) {
+tensor_t Model::prefillLogits(const int64_t *token_ids, size_t ntoken, size_t output_rows) {
+    _graph_needs_sync_from_default = true;
+    tensor_t input_ids = scratch(_buf_input_ids, {ntoken}, WGINFER_DTYPE_I64);
+    input_ids->load(token_ids);
+    tensor_t x = scratch(_buf_x, {ntoken, _meta.hs}, _meta.dtype);
+    ops::embedding(x, input_ids, _weights.in_embed);
+    return prefillLogitsFromHidden(x, ntoken, output_rows, nullptr, 0);
+}
+
+tensor_t Model::prefillLogitsEmbeds(
+    tensor_t inputs_embeds,
+    size_t output_rows,
+    const int64_t *position_ids_3d,
+    size_t position_ids_len) {
+    CHECK_ARGUMENT(inputs_embeds != nullptr, "Qwen3.5 inputs_embeds must not be null");
+    CHECK_ARGUMENT(inputs_embeds->ndim() == 2, "Qwen3.5 inputs_embeds must be a 2D tensor [seqlen, hidden_size]");
+    const size_t ntoken = inputs_embeds->shape()[0];
+    CHECK_ARGUMENT(ntoken > 0, "Qwen3.5 inputs_embeds seqlen must be positive");
+    CHECK_ARGUMENT(inputs_embeds->shape()[1] == _meta.hs, "Qwen3.5 inputs_embeds hidden_size mismatch");
+    CHECK_ARGUMENT(inputs_embeds->dtype() == _meta.dtype, "Qwen3.5 inputs_embeds dtype mismatch");
+    CHECK_ARGUMENT(
+        inputs_embeds->deviceType() == _device_type && inputs_embeds->deviceId() == _device_id,
+        "Qwen3.5 inputs_embeds device mismatch");
+    CHECK_ARGUMENT(inputs_embeds->isContiguous(), "Qwen3.5 inputs_embeds must be contiguous");
+
+    _graph_needs_sync_from_default = true;
+    tensor_t x = scratch(_buf_x, {ntoken, _meta.hs}, _meta.dtype);
+    wginfer::core::context().setDevice(_device_type, _device_id);
+    const WginferRuntimeAPI *api = wginfer::core::context().runtime().api();
+    api->memcpy_sync(
+        x->data(),
+        inputs_embeds->data(),
+        inputs_embeds->numel() * inputs_embeds->elementSize(),
+        (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2D);
+    return prefillLogitsFromHidden(x, ntoken, output_rows, position_ids_3d, position_ids_len);
+}
+
+void Model::prefillDecoderLayer(
+    tensor_t x,
+    tensor_t x_norm,
+    size_t layer_idx,
+    size_t start_pos,
+    size_t output_rows,
+    const int64_t *mrope_pos_host,
+    const int64_t *mrope_pos_dev) {
     tensor_t attn_proj;
     if (_layer_types[layer_idx] == LayerType::LinearAttention) {
         attn_proj = prefillLinearAttentionLayer(x_norm, layer_idx);
     } else {
-        attn_proj = prefillFullAttentionLayer(x_norm, layer_idx, start_pos);
+        attn_proj = prefillFullAttentionLayer(x_norm, layer_idx, start_pos, mrope_pos_host, mrope_pos_dev);
     }
     ops::fused_add_rms_norm(x_norm, x, attn_proj, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
     runMLPBlock(x, x_norm, layer_idx, output_rows);
 }
 
 tensor_t Model::decodeOneTokenLogits(int64_t token_id) {
+    const int64_t rope_pos = static_cast<int64_t>(_cache_len) + _rope_delta;
+    CHECK_ARGUMENT(rope_pos >= 0, "Qwen3.5 decodeOneTokenLogits: negative rope position");
     _graph_needs_sync_from_default = true;
     tensor_t input_ids = scratch(_buf_input_ids, {1}, WGINFER_DTYPE_I64);
     input_ids->load(&token_id);
@@ -1091,7 +1310,7 @@ tensor_t Model::decodeOneTokenLogits(int64_t token_id) {
     if (_meta.nlayer > 0) {
         ops::rms_norm(x_norm, x, _weights.attn_norm_w[0], _meta.epsilon);
         for (size_t i = 0; i < _meta.nlayer; ++i) {
-            decodeDecoderLayer(x, x_norm, i, _cache_len);
+            decodeDecoderLayer(x, x_norm, i, _cache_len, rope_pos);
         }
     } else {
         ops::rms_norm(x_norm, x, _weights.out_norm_w, _meta.epsilon);
@@ -1099,12 +1318,17 @@ tensor_t Model::decodeOneTokenLogits(int64_t token_id) {
     return finalLogitsFromHidden(x_norm, 1, 1);
 }
 
-void Model::decodeDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t start_pos) {
+void Model::decodeDecoderLayer(
+    tensor_t x,
+    tensor_t x_norm,
+    size_t layer_idx,
+    size_t start_pos,
+    int64_t rope_pos) {
     tensor_t attn_proj;
     if (_layer_types[layer_idx] == LayerType::LinearAttention) {
         attn_proj = decodeLinearAttentionLayer(x_norm, layer_idx);
     } else {
-        attn_proj = decodeFullAttentionLayer(x_norm, layer_idx, start_pos);
+        attn_proj = decodeFullAttentionLayer(x_norm, layer_idx, start_pos, rope_pos);
     }
     ops::fused_add_rms_norm(x_norm, x, attn_proj, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
     runMLPBlock(x, x_norm, layer_idx, 1);
@@ -1158,6 +1382,8 @@ int64_t Model::infer(
 
     const bool greedy = (top_k == 1) || (temperature <= 0.0f);
     if (greedy && _cache_len > 0 && ntoken == 1 && _decode_graph != nullptr) {
+        const int64_t rope_pos = static_cast<int64_t>(_cache_len) + _rope_delta;
+        CHECK_ARGUMENT(rope_pos >= 0, "Qwen3.5 infer: negative rope position");
         for (size_t i = 0; i < _meta.nlayer; ++i) {
             if (_layer_types[i] == LayerType::FullAttention) {
                 ensureFullAttentionCacheCapacity(i, _cache_len + 1, _cache_len);
@@ -1173,6 +1399,7 @@ int64_t Model::infer(
                 _linear_qkv_history_gpu,
                 token_ids[0],
                 _cache_len,
+                rope_pos,
                 _graph_needs_sync_from_default)) {
             _cache_len += 1;
             return *next;
@@ -1181,6 +1408,7 @@ int64_t Model::infer(
 
     tensor_t logits;
     if (_cache_len == 0) {
+        _rope_delta = 0;
         logits = prefillLogits(token_ids, ntoken, 1);
         _cache_len = ntoken;
     } else if (ntoken == 1) {
@@ -1193,6 +1421,30 @@ int64_t Model::infer(
         }
     }
 
+    if (greedy) {
+        return greedyNextToken(logits);
+    }
+
+    tensor_t last_logits = logits->slice(0, logits->shape()[0] - 1, logits->shape()[0])->view({_meta.voc});
+    return models::sample_from_logits(tensorToHostF32(last_logits), top_k, top_p, temperature);
+}
+
+int64_t Model::inferEmbeds(
+    tensor_t inputs_embeds,
+    const int64_t *position_ids_3d,
+    size_t position_ids_len,
+    int64_t rope_delta,
+    int top_k,
+    float top_p,
+    float temperature) {
+    CHECK_ARGUMENT(_cache_len == 0, "Qwen3.5 inferEmbeds: cache must be empty (call reset_cache first)");
+    wginfer::core::context().setDevice(_device_type, _device_id);
+
+    tensor_t logits = prefillLogitsEmbeds(inputs_embeds, 1, position_ids_3d, position_ids_len);
+    _cache_len = inputs_embeds->shape()[0];
+    _rope_delta = rope_delta;
+
+    const bool greedy = (top_k == 1) || (temperature <= 0.0f);
     if (greedy) {
         return greedyNextToken(logits);
     }

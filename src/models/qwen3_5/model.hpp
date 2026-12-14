@@ -50,6 +50,10 @@ struct ModelMeta {
     size_t linear_value_head_dim;
     size_t linear_conv_kernel_dim;
     float partial_rotary_factor;
+    bool mrope_interleaved = true;
+    size_t mrope_section_t = 11;
+    size_t mrope_section_h = 11;
+    size_t mrope_section_w = 10;
 };
 
 struct ModelWeights {
@@ -113,6 +117,7 @@ private:
     wginferDeviceType_t _device_type;
     int _device_id;
     size_t _cache_len;
+    int64_t _rope_delta;
 
     std::vector<tensor_t> _full_k_cache;
     std::vector<tensor_t> _full_v_cache;
@@ -124,6 +129,7 @@ private:
     bool _graph_needs_sync_from_default = true;
 
     mutable TensorBuffer _buf_input_ids;
+    mutable TensorBuffer _buf_mrope_pos;
     mutable TensorBuffer _buf_x;
     mutable TensorBuffer _buf_x_norm;
     mutable TensorBuffer _buf_scratch_a;
@@ -168,14 +174,46 @@ private:
     tensor_t finalLogitsFromHidden(tensor_t x_norm, size_t seqlen, size_t output_rows) const;
     tensor_t applyFullAttentionGate(tensor_t attn_flat, tensor_t gate, size_t seqlen) const;
     void runMLPBlock(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t output_rows) const;
-    void prefillDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t start_pos, size_t output_rows);
-    void decodeDecoderLayer(tensor_t x, tensor_t x_norm, size_t layer_idx, size_t start_pos);
+    void prefillDecoderLayer(
+        tensor_t x,
+        tensor_t x_norm,
+        size_t layer_idx,
+        size_t start_pos,
+        size_t output_rows,
+        const int64_t *mrope_pos_host,
+        const int64_t *mrope_pos_dev);
+    void decodeDecoderLayer(
+        tensor_t x,
+        tensor_t x_norm,
+        size_t layer_idx,
+        size_t start_pos,
+        int64_t rope_pos);
 
     tensor_t prefillLinearAttentionLayer(tensor_t x_norm, size_t layer_idx);
     tensor_t decodeLinearAttentionLayer(tensor_t x_norm, size_t layer_idx);
-    tensor_t prefillFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos);
-    tensor_t decodeFullAttentionLayer(tensor_t x_norm, size_t layer_idx, size_t start_pos);
+    tensor_t prefillFullAttentionLayer(
+        tensor_t x_norm,
+        size_t layer_idx,
+        size_t start_pos,
+        const int64_t *mrope_pos_host,
+        const int64_t *mrope_pos_dev);
+    tensor_t decodeFullAttentionLayer(
+        tensor_t x_norm,
+        size_t layer_idx,
+        size_t start_pos,
+        int64_t rope_pos);
+    tensor_t prefillLogitsFromHidden(
+        tensor_t x,
+        size_t ntoken,
+        size_t output_rows,
+        const int64_t *mrope_pos_host,
+        size_t mrope_pos_len);
     tensor_t prefillLogits(const int64_t *token_ids, size_t ntoken, size_t output_rows);
+    tensor_t prefillLogitsEmbeds(
+        tensor_t inputs_embeds,
+        size_t output_rows,
+        const int64_t *position_ids_3d,
+        size_t position_ids_len);
     tensor_t decodeOneTokenLogits(int64_t token_id);
 
     int64_t greedyNextToken(tensor_t logits) const;
@@ -204,10 +242,25 @@ public:
     void setLayerWeight(const std::string &name, size_t layer_idx, tensor_t tensor);
 
     void reset_cache();
+    size_t cacheLen() const;
+    int64_t ropeDelta() const;
     tensor_t forwardLogits(const int64_t *token_ids, size_t ntoken);
+    tensor_t forwardLogitsEmbeds(
+        tensor_t inputs_embeds,
+        const int64_t *position_ids_3d = nullptr,
+        size_t position_ids_len = 0,
+        int64_t rope_delta = 0);
     int64_t infer(
         const int64_t *token_ids,
         size_t ntoken,
+        int top_k = 1,
+        float top_p = 1.0f,
+        float temperature = 1.0f);
+    int64_t inferEmbeds(
+        tensor_t inputs_embeds,
+        const int64_t *position_ids_3d = nullptr,
+        size_t position_ids_len = 0,
+        int64_t rope_delta = 0,
         int top_k = 1,
         float top_p = 1.0f,
         float temperature = 1.0f);
