@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import itertools
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -15,6 +17,8 @@ from .._wginfer.core import Tensor
 from .._wginfer.models import Qwen3_5LayerType
 from .._wginfer.models import Qwen3_5Meta
 from .._wginfer.models import Qwen3_5Model
+from .._wginfer.models import Qwen3_5VisionMeta
+from .._wginfer.models import Qwen3_5VisionModel
 from ._config import ModelConfigView
 from ._config import UnsupportedModelConfigError
 from ._config import load_model_config
@@ -122,6 +126,25 @@ class Qwen3_5TextMeta:
 
 
 @dataclass(frozen=True)
+class Qwen3_5VisionConfigMeta:
+    dtype: DataType
+    depth: int
+    hidden_size: int
+    intermediate_size: int
+    num_heads: int
+    in_channels: int
+    patch_size: int
+    temporal_patch_size: int
+    spatial_merge_size: int
+    out_hidden_size: int
+    num_position_embeddings: int
+    layer_norm_eps: float
+    rope_theta: float
+    image_token_id: int
+    video_token_id: int
+
+
+@dataclass(frozen=True)
 class Qwen3_5WeightIndex:
     total_size: int
     shard_files: tuple[str, ...]
@@ -165,6 +188,207 @@ def parse_qwen3_5_text_meta(text_config: dict[str, Any]) -> Qwen3_5TextMeta:
         mrope_section=mrope_section,
         layer_types=layer_types,
     )
+
+
+def parse_qwen3_5_vision_meta(raw_config: dict[str, Any]) -> Qwen3_5VisionConfigMeta | None:
+    vision_config = raw_config.get("vision_config")
+    if not isinstance(vision_config, dict):
+        return None
+    required_fields = (
+        "depth",
+        "hidden_size",
+        "intermediate_size",
+        "num_heads",
+        "out_hidden_size",
+        "num_position_embeddings",
+    )
+    if any(field not in vision_config for field in required_fields):
+        return None
+
+    rope_params = vision_config.get("rope_parameters")
+    rope_theta = 10000.0
+    if isinstance(rope_params, dict) and "rope_theta" in rope_params:
+        rope_theta = float(rope_params["rope_theta"])
+    elif "rope_theta" in vision_config:
+        rope_theta = float(vision_config["rope_theta"])
+
+    return Qwen3_5VisionConfigMeta(
+        dtype=DataType.BF16,
+        depth=int(vision_config["depth"]),
+        hidden_size=int(vision_config["hidden_size"]),
+        intermediate_size=int(vision_config["intermediate_size"]),
+        num_heads=int(vision_config["num_heads"]),
+        in_channels=int(vision_config.get("in_channels", 3)),
+        patch_size=int(vision_config.get("patch_size", 16)),
+        temporal_patch_size=int(vision_config.get("temporal_patch_size", 2)),
+        spatial_merge_size=int(vision_config.get("spatial_merge_size", 2)),
+        out_hidden_size=int(vision_config["out_hidden_size"]),
+        num_position_embeddings=int(vision_config["num_position_embeddings"]),
+        layer_norm_eps=float(vision_config.get("layer_norm_eps", 1e-6)),
+        rope_theta=rope_theta,
+        image_token_id=int(raw_config.get("image_token_id", 248056)),
+        video_token_id=int(raw_config.get("video_token_id", 248057)),
+    )
+
+
+def _normalize_token_ids(input_ids: torch.Tensor | Sequence[int]) -> list[int]:
+    if isinstance(input_ids, torch.Tensor):
+        t = input_ids.detach().cpu().to(torch.int64)
+        if t.ndim == 2 and t.shape[0] == 1:
+            t = t[0]
+        elif t.ndim != 1:
+            raise ValueError(f"Expected 1D or [1, seqlen] input_ids, got shape {tuple(t.shape)}")
+        return [int(x) for x in t.tolist()]
+    return [int(x) for x in input_ids]
+
+
+def _normalize_grid_thw(
+    grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None,
+) -> list[tuple[int, int, int]]:
+    if grid_thw is None:
+        return []
+    if isinstance(grid_thw, torch.Tensor):
+        t = grid_thw.detach().cpu().to(torch.int64)
+        if t.ndim == 1:
+            if t.numel() == 0:
+                return []
+            if t.numel() % 3 != 0:
+                raise ValueError(f"Expected flat grid_thw length divisible by 3, got {t.numel()}")
+            t = t.view(-1, 3)
+        elif t.ndim != 2 or t.shape[1] != 3:
+            raise ValueError(f"Expected grid_thw shape [N, 3], got {tuple(t.shape)}")
+        return [(int(a), int(b), int(c)) for a, b, c in t.tolist()]
+
+    seq = list(grid_thw)
+    if not seq:
+        return []
+    if isinstance(seq[0], (list, tuple, torch.Tensor)):
+        rows: list[tuple[int, int, int]] = []
+        for row in seq:
+            vals = [int(x) for x in (row.tolist() if isinstance(row, torch.Tensor) else row)]
+            if len(vals) != 3:
+                raise ValueError(f"Expected 3 ints per grid_thw row, got {vals}")
+            rows.append((vals[0], vals[1], vals[2]))
+        return rows
+    if len(seq) % 3 != 0:
+        raise ValueError(f"Expected flat grid_thw length divisible by 3, got {len(seq)}")
+    return [(int(seq[i]), int(seq[i + 1]), int(seq[i + 2])) for i in range(0, len(seq), 3)]
+
+
+def compute_qwen3_5_rope_index(
+    input_ids: torch.Tensor | Sequence[int],
+    *,
+    image_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+    video_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+    mm_token_type_ids: torch.Tensor | Sequence[int] | None = None,
+    spatial_merge_size: int = 2,
+    image_token_id: int = 248056,
+    video_token_id: int = 248057,
+) -> tuple[list[int], int]:
+    token_ids = _normalize_token_ids(input_ids)
+    if not token_ids:
+        return [], 0
+    if spatial_merge_size <= 0:
+        raise ValueError(f"spatial_merge_size must be positive, got {spatial_merge_size}")
+
+    image_grids = _normalize_grid_thw(image_grid_thw)
+    expanded_video_grids: list[tuple[int, int, int]] = []
+    for gt, gh, gw in _normalize_grid_thw(video_grid_thw):
+        if gt <= 0 or gh <= 0 or gw <= 0:
+            raise ValueError(f"Invalid video grid_thw entry {(gt, gh, gw)}")
+        expanded_video_grids.extend([(1, gh, gw)] * gt)
+
+    if mm_token_type_ids is None:
+        token_types = [
+            1 if tid == image_token_id else (2 if tid == video_token_id else 0)
+            for tid in token_ids
+        ]
+    else:
+        token_types = _normalize_token_ids(mm_token_type_ids)
+        if len(token_types) != len(token_ids):
+            raise ValueError(
+                f"mm_token_type_ids length {len(token_types)} != input_ids length {len(token_ids)}"
+            )
+
+    grid_iters = {
+        1: iter(image_grids),
+        2: iter(expanded_video_grids),
+    }
+    pos_t: list[int] = []
+    pos_h: list[int] = []
+    pos_w: list[int] = []
+    current_pos = 0
+
+    for modality_type, group in itertools.groupby(enumerate(token_types), lambda x: x[1]):
+        group_list = list(group)
+        run_len = len(group_list)
+        if modality_type == 0:
+            coords = list(range(current_pos, current_pos + run_len))
+            pos_t.extend(coords)
+            pos_h.extend(coords)
+            pos_w.extend(coords)
+            current_pos += run_len
+        elif modality_type in (1, 2):
+            try:
+                gt, gh, gw = next(grid_iters[modality_type])
+            except StopIteration as exc:
+                raise ValueError("Missing grid_thw entry for multimodal placeholder group") from exc
+            if gt <= 0 or gh <= 0 or gw <= 0 or gh % spatial_merge_size != 0 or gw % spatial_merge_size != 0:
+                raise ValueError(f"Invalid grid_thw {(gt, gh, gw)} for spatial_merge_size={spatial_merge_size}")
+            llm_h = gh // spatial_merge_size
+            llm_w = gw // spatial_merge_size
+            if gt * llm_h * llm_w != run_len:
+                raise ValueError(
+                    f"Multimodal token run length {run_len} != expected {gt * llm_h * llm_w} for grid {(gt, gh, gw)}"
+                )
+            for ti in range(gt):
+                t_val = current_pos + ti
+                for hi in range(llm_h):
+                    h_val = current_pos + hi
+                    for wi in range(llm_w):
+                        pos_t.append(t_val)
+                        pos_h.append(h_val)
+                        pos_w.append(current_pos + wi)
+            current_pos += max(gh, gw) // spatial_merge_size
+        else:
+            raise ValueError(f"Unsupported mm_token_type_id: {modality_type}")
+
+    for modality_type, it in grid_iters.items():
+        if next(it, None) is not None:
+            kind = "image" if modality_type == 1 else "video"
+            raise ValueError(f"Unused {kind}_grid_thw entries after matching input_ids placeholders")
+
+    max_pos = max(max(pos_t), max(pos_h), max(pos_w))
+    rope_delta = (max_pos + 1) - len(token_ids)
+    return pos_t + pos_h + pos_w, rope_delta
+
+
+_VISION_GLOBAL_WEIGHT_MAP = {
+    "model.visual.patch_embed.proj.weight": "patch_embed_w",
+    "model.visual.patch_embed.proj.bias": "patch_embed_b",
+    "model.visual.pos_embed.weight": "pos_embed_w",
+    "model.visual.merger.norm.weight": "merger_norm_w",
+    "model.visual.merger.norm.bias": "merger_norm_b",
+    "model.visual.merger.linear_fc1.weight": "merger_fc1_w",
+    "model.visual.merger.linear_fc1.bias": "merger_fc1_b",
+    "model.visual.merger.linear_fc2.weight": "merger_fc2_w",
+    "model.visual.merger.linear_fc2.bias": "merger_fc2_b",
+}
+
+_VISION_BLOCK_WEIGHT_MAP = {
+    "norm1.weight": "norm1_w",
+    "norm1.bias": "norm1_b",
+    "norm2.weight": "norm2_w",
+    "norm2.bias": "norm2_b",
+    "attn.qkv.weight": "attn_qkv_w",
+    "attn.qkv.bias": "attn_qkv_b",
+    "attn.proj.weight": "attn_proj_w",
+    "attn.proj.bias": "attn_proj_b",
+    "mlp.linear_fc1.weight": "mlp_fc1_w",
+    "mlp.linear_fc1.bias": "mlp_fc1_b",
+    "mlp.linear_fc2.weight": "mlp_fc2_w",
+    "mlp.linear_fc2.bias": "mlp_fc2_b",
+}
 
 
 def load_qwen3_5_weight_index(model_path: str | Path) -> Qwen3_5WeightIndex:
@@ -222,7 +446,13 @@ def load_qwen3_5_weight_index(model_path: str | Path) -> Qwen3_5WeightIndex:
 
 
 class Qwen3_5:
-    def __init__(self, model_path, device: DeviceType = DeviceType.CPU):
+    def __init__(
+        self,
+        model_path,
+        device: DeviceType = DeviceType.CPU,
+        *,
+        load_vision: bool = True,
+    ):
         model_path = Path(model_path)
         config = load_model_config(model_path)
         view = resolve_model_config(config)
@@ -233,17 +463,33 @@ class Qwen3_5:
 
         self.model_path = model_path
         self.device = device
-        self.text_only = True
         self.config_view = view
         self.meta = parse_qwen3_5_text_meta(view.text_config)
+        self.vision_meta = parse_qwen3_5_vision_meta(view.raw_config)
+        self.image_token_id = (
+            self.vision_meta.image_token_id
+            if self.vision_meta is not None
+            else int(view.raw_config.get("image_token_id", 248056))
+        )
+        self.video_token_id = (
+            self.vision_meta.video_token_id
+            if self.vision_meta is not None
+            else int(view.raw_config.get("video_token_id", 248057))
+        )
         self.layers = tuple(
             Qwen3_5LayerSpec(index=i, layer_type=layer_type)
             for i, layer_type in enumerate(self.meta.layer_types)
         )
         self.weight_index = load_qwen3_5_weight_index(model_path)
+        self._vision_enabled = bool(
+            load_vision and self.vision_meta is not None and self.weight_index.vision_weight_count > 0
+        )
+        self.text_only = not self._vision_enabled
         self._validate_weight_index()
         self.runtime_meta = None
         self.runtime_model = None
+        self.vision_runtime_meta = None
+        self.vision_model = None
         self._runtime_weights_loaded = False
         self._init_runtime_model()
 
@@ -281,6 +527,24 @@ class Qwen3_5:
         runtime_layer_types = [layer_type_map[layer.layer_type] for layer in self.layers]
         self.runtime_meta = runtime_meta
         self.runtime_model = Qwen3_5Model(runtime_meta, runtime_layer_types, self.device, 0)
+
+        if self._vision_enabled and self.vision_meta is not None:
+            vmeta = Qwen3_5VisionMeta()
+            vmeta.dtype = self.vision_meta.dtype
+            vmeta.depth = self.vision_meta.depth
+            vmeta.hidden_size = self.vision_meta.hidden_size
+            vmeta.intermediate_size = self.vision_meta.intermediate_size
+            vmeta.num_heads = self.vision_meta.num_heads
+            vmeta.in_channels = self.vision_meta.in_channels
+            vmeta.patch_size = self.vision_meta.patch_size
+            vmeta.temporal_patch_size = self.vision_meta.temporal_patch_size
+            vmeta.spatial_merge_size = self.vision_meta.spatial_merge_size
+            vmeta.out_hidden_size = self.vision_meta.out_hidden_size
+            vmeta.num_position_embeddings = self.vision_meta.num_position_embeddings
+            vmeta.layer_norm_eps = self.vision_meta.layer_norm_eps
+            vmeta.rope_theta = self.vision_meta.rope_theta
+            self.vision_runtime_meta = vmeta
+            self.vision_model = Qwen3_5VisionModel(vmeta, self.device, 0)
 
     def _validate_weight_index(self) -> None:
         weight_map = self.weight_index.weight_map
@@ -332,12 +596,23 @@ class Qwen3_5:
                 if key not in weight_map:
                     missing.append(key)
 
+        if self._vision_enabled and self.vision_meta is not None:
+            for key in _VISION_GLOBAL_WEIGHT_MAP:
+                if key not in weight_map:
+                    missing.append(key)
+            for blk in range(self.vision_meta.depth):
+                blk_prefix = f"model.visual.blocks.{blk}."
+                for suffix in _VISION_BLOCK_WEIGHT_MAP:
+                    key = blk_prefix + suffix
+                    if key not in weight_map:
+                        missing.append(key)
+
         if missing:
             preview = ", ".join(missing[:8])
             if len(missing) > 8:
                 preview += f", ... (+{len(missing) - 8} more)"
             raise UnsupportedModelConfigError(
-                f"Qwen3.5 checkpoint at {self.model_path} is missing expected language-model weights: {preview}"
+                f"Qwen3.5 checkpoint at {self.model_path} is missing expected weights: {preview}"
             )
 
     def summary(self) -> dict[str, Any]:
@@ -349,6 +624,7 @@ class Qwen3_5:
             "model_path": str(self.model_path),
             "text_only": self.text_only,
             "has_vision_tower": self.config_view.has_vision,
+            "vision_loaded": self._vision_enabled and self._runtime_weights_loaded,
             "nlayer": self.meta.nlayer,
             "hidden_size": self.meta.hs,
             "num_attention_heads": self.meta.nh,
@@ -417,6 +693,7 @@ class Qwen3_5:
             return
 
         loaded = 0
+        vision_loaded = 0
         skipped = 0
         packed_storages: dict[tuple[str, int], Tensor] = {}
         torch_pack_dtypes = {
@@ -510,6 +787,33 @@ class Qwen3_5:
                 if key == "model.language_model.norm.weight":
                     set_global("out_norm_w", tensor, add_one=True)
                     loaded += 1
+                    continue
+
+                if self._vision_enabled and self.vision_model is not None and key.startswith("model.visual."):
+                    if key in _VISION_GLOBAL_WEIGHT_MAP:
+                        self.vision_model.set_weight(
+                            _VISION_GLOBAL_WEIGHT_MAP[key],
+                            self._runtime_tensor_from_torch(tensor, dtype=self.vision_meta.dtype),
+                        )
+                        vision_loaded += 1
+                        continue
+                    if key.startswith("model.visual.blocks."):
+                        parts = key.split(".")
+                        if len(parts) >= 5:
+                            try:
+                                blk_idx = int(parts[3])
+                            except ValueError:
+                                blk_idx = -1
+                            blk_suffix = ".".join(parts[4:])
+                            if 0 <= blk_idx < self.vision_meta.depth and blk_suffix in _VISION_BLOCK_WEIGHT_MAP:
+                                self.vision_model.set_block_weight(
+                                    _VISION_BLOCK_WEIGHT_MAP[blk_suffix],
+                                    blk_idx,
+                                    self._runtime_tensor_from_torch(tensor, dtype=self.vision_meta.dtype),
+                                )
+                                vision_loaded += 1
+                                continue
+                    skipped += 1
                     continue
 
                 if not key.startswith("model.language_model.layers."):
@@ -641,7 +945,10 @@ class Qwen3_5:
             del shard
 
         self._runtime_weights_loaded = True
-        print(f"[wginfer] Qwen3.5 runtime weights ready. loaded={loaded}, skipped={skipped}")
+        print(
+            f"[wginfer] Qwen3.5 runtime weights ready. "
+            f"llm_loaded={loaded}, vision_loaded={vision_loaded}, skipped={skipped}"
+        )
 
     def _ensure_runtime_ready(self) -> None:
         if self.runtime_model is None:
@@ -651,28 +958,34 @@ class Qwen3_5:
     def load_weights(self) -> None:
         self._ensure_runtime_ready()
 
-    def _prepare_runtime_embeds(self, inputs_embeds: Tensor | torch.Tensor) -> Tensor:
-        if isinstance(inputs_embeds, Tensor):
-            if inputs_embeds.ndim() == 3 and inputs_embeds.shape()[0] == 1:
-                return inputs_embeds.view(inputs_embeds.shape()[1], inputs_embeds.shape()[2])
-            if inputs_embeds.ndim() != 2:
-                raise ValueError(f"Expected 2D inputs_embeds, got shape {inputs_embeds.shape()}")
-            return inputs_embeds
+    def _to_device_2d_tensor(
+        self,
+        tensor_in: Tensor | torch.Tensor,
+        expected_dtype: DataType,
+        *,
+        name: str = "tensor",
+    ) -> Tensor:
+        if isinstance(tensor_in, Tensor):
+            if tensor_in.ndim() == 3 and tensor_in.shape()[0] == 1:
+                return tensor_in.view(tensor_in.shape()[1], tensor_in.shape()[2])
+            if tensor_in.ndim() != 2:
+                raise ValueError(f"Expected 2D {name}, got shape {tensor_in.shape()}")
+            return tensor_in
 
-        if not isinstance(inputs_embeds, torch.Tensor):
-            raise TypeError(f"inputs_embeds must be a wginfer.Tensor or torch.Tensor, got {type(inputs_embeds).__name__}")
+        if not isinstance(tensor_in, torch.Tensor):
+            raise TypeError(f"{name} must be a wginfer.Tensor or torch.Tensor, got {type(tensor_in).__name__}")
 
-        tensor = inputs_embeds.detach()
+        tensor = tensor_in.detach()
         if tensor.ndim == 3 and tensor.shape[0] == 1:
             tensor = tensor.squeeze(0)
         if tensor.ndim != 2:
-            raise ValueError(f"Expected 2D inputs_embeds, got shape {tuple(tensor.shape)}")
+            raise ValueError(f"Expected 2D {name}, got shape {tuple(tensor.shape)}")
 
         target_torch_dtype = {
             DataType.BF16: torch.bfloat16,
             DataType.F16: torch.float16,
             DataType.F32: torch.float32,
-        }[self.meta.dtype]
+        }[expected_dtype]
         if tensor.dtype != target_torch_dtype:
             tensor = tensor.to(target_torch_dtype)
 
@@ -686,7 +999,10 @@ class Qwen3_5:
             if tensor.device.type == "cuda":
                 torch.cuda.current_stream(tensor.device).synchronize()
             return Tensor.from_dlpack(tensor)
-        return self._to_wginfer_tensor(tensor, dtype=self.meta.dtype)
+        return self._to_wginfer_tensor(tensor, dtype=expected_dtype)
+
+    def _prepare_runtime_embeds(self, inputs_embeds: Tensor | torch.Tensor) -> Tensor:
+        return self._to_device_2d_tensor(inputs_embeds, self.meta.dtype, name="inputs_embeds")
 
     @staticmethod
     def _prepare_runtime_position_ids(
@@ -865,3 +1181,221 @@ class Qwen3_5:
             temperature=temperature,
             ignore_eos=ignore_eos,
         )
+
+    def encode_vision(
+        self,
+        pixel_values: Tensor | torch.Tensor,
+        grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int],
+    ) -> Tensor:
+        self._ensure_runtime_ready()
+        if self.vision_model is None or self.vision_meta is None:
+            raise RuntimeError("Qwen3.5 Vision Tower is not enabled for this model instance.")
+        grids = _normalize_grid_thw(grid_thw)
+        if not grids:
+            raise ValueError("grid_thw must not be empty when encoding vision inputs.")
+        flat_grid = [dim for row in grids for dim in row]
+        pv = self._to_device_2d_tensor(pixel_values, self.vision_meta.dtype, name="pixel_values")
+        return self.vision_model.forward(pv, flat_grid)
+
+    def prepare_multimodal_inputs(
+        self,
+        input_ids: torch.Tensor | Sequence[int],
+        *,
+        pixel_values: Tensor | torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+        pixel_values_videos: Tensor | torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+        mm_token_type_ids: torch.Tensor | Sequence[int] | None = None,
+        timings: dict[str, Any] | None = None,
+    ) -> tuple[Tensor, list[int], int]:
+        self._ensure_runtime_ready()
+        prompt_tokens = _normalize_token_ids(input_ids)
+        if not prompt_tokens:
+            raise ValueError("input_ids must not be empty.")
+        if pixel_values is not None and image_grid_thw is None:
+            raise ValueError("image_grid_thw is required when pixel_values is provided.")
+        if pixel_values_videos is not None and video_grid_thw is None:
+            raise ValueError("video_grid_thw is required when pixel_values_videos is provided.")
+
+        sync_cuda = timings is not None and self.device == DeviceType.NVIDIA
+        if sync_cuda:
+            torch.cuda.synchronize()
+        t_vis0 = time.perf_counter()
+        image_embeds = self.encode_vision(pixel_values, image_grid_thw) if pixel_values is not None else None
+        video_embeds = (
+            self.encode_vision(pixel_values_videos, video_grid_thw)
+            if pixel_values_videos is not None
+            else None
+        )
+        if sync_cuda:
+            torch.cuda.synchronize()
+        vision_ms = (time.perf_counter() - t_vis0) * 1000.0
+
+        merge_size = self.vision_meta.spatial_merge_size if self.vision_meta is not None else 2
+        flat_pos, rope_delta = compute_qwen3_5_rope_index(
+            prompt_tokens,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            mm_token_type_ids=mm_token_type_ids,
+            spatial_merge_size=merge_size,
+            image_token_id=self.image_token_id,
+            video_token_id=self.video_token_id,
+        )
+
+        if sync_cuda:
+            torch.cuda.synchronize()
+        t_scat0 = time.perf_counter()
+        mm_embeds = self.runtime_model.build_multimodal_embeds(
+            prompt_tokens,
+            image_embeds,
+            self.image_token_id if image_embeds is not None else -1,
+            video_embeds,
+            self.video_token_id if video_embeds is not None else -1,
+        )
+        if sync_cuda:
+            torch.cuda.synchronize()
+        scatter_ms = (time.perf_counter() - t_scat0) * 1000.0
+
+        if timings is not None:
+            timings["vision_ms"] = vision_ms
+            timings["scatter_ms"] = scatter_ms
+        return mm_embeds, flat_pos, rope_delta
+
+    def generate_multimodal(
+        self,
+        input_ids: torch.Tensor | Sequence[int],
+        *,
+        pixel_values: Tensor | torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+        pixel_values_videos: Tensor | torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+        mm_token_type_ids: torch.Tensor | Sequence[int] | None = None,
+        max_new_tokens: int = 128,
+        top_k: int = 1,
+        top_p: float = 1.0,
+        temperature: float = 1.0,
+        ignore_eos: bool = False,
+        timings: dict[str, Any] | None = None,
+    ) -> list[int]:
+        prompt_tokens = _normalize_token_ids(input_ids)
+        generated = list(
+            self.generate_multimodal_stream(
+                prompt_tokens,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                mm_token_type_ids=mm_token_type_ids,
+                max_new_tokens=max_new_tokens,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
+                ignore_eos=ignore_eos,
+                timings=timings,
+            )
+        )
+        return prompt_tokens + generated
+
+    def generate_multimodal_stream(
+        self,
+        input_ids: torch.Tensor | Sequence[int],
+        *,
+        pixel_values: Tensor | torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+        pixel_values_videos: Tensor | torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | Sequence[Sequence[int]] | Sequence[int] | None = None,
+        mm_token_type_ids: torch.Tensor | Sequence[int] | None = None,
+        max_new_tokens: int = 128,
+        top_k: int = 1,
+        top_p: float = 1.0,
+        temperature: float = 1.0,
+        ignore_eos: bool = False,
+        timings: dict[str, Any] | None = None,
+    ):
+        prompt_tokens = _normalize_token_ids(input_ids)
+        if not prompt_tokens:
+            return
+        max_new_tokens = max(int(max_new_tokens), 1)
+
+        if pixel_values is None and pixel_values_videos is None:
+            if timings is not None:
+                timings["vision_ms"] = 0.0
+                timings["scatter_ms"] = 0.0
+                t0 = time.perf_counter()
+                stream_it = self.generate_stream(
+                    prompt_tokens,
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    ignore_eos=ignore_eos,
+                )
+                first = next(stream_it, None)
+                if first is None:
+                    return
+                timings["prefill_ms"] = (time.perf_counter() - t0) * 1000.0
+                yield first
+                t_dec0 = time.perf_counter()
+                dec_count = 0
+                for tok in stream_it:
+                    dec_count += 1
+                    yield tok
+                timings["decode_ms"] = (time.perf_counter() - t_dec0) * 1000.0
+                timings["decode_tokens"] = dec_count
+                return
+            yield from self.generate_stream(
+                prompt_tokens,
+                max_new_tokens=max_new_tokens,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
+                ignore_eos=ignore_eos,
+            )
+            return
+
+        mm_embeds, flat_pos, rope_delta = self.prepare_multimodal_inputs(
+            prompt_tokens,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            mm_token_type_ids=mm_token_type_ids,
+            timings=timings,
+        )
+        self.runtime_model.reset_cache()
+
+        t_pre0 = time.perf_counter()
+        first_token = int(
+            self.runtime_model.infer_embeds(
+                mm_embeds,
+                flat_pos,
+                int(rope_delta),
+                int(top_k),
+                float(top_p),
+                float(temperature),
+            )
+        )
+        prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
+        if timings is not None:
+            timings["prefill_ms"] = prefill_ms
+        yield first_token
+
+        t_dec0 = time.perf_counter()
+        dec_count = 0
+        next_token = first_token
+        for _ in range(max_new_tokens - 1):
+            if not ignore_eos and next_token == self.meta.end_token:
+                break
+            next_token = int(
+                self.runtime_model.infer(
+                    [next_token],
+                    int(top_k),
+                    float(top_p),
+                    float(temperature),
+                )
+            )
+            dec_count += 1
+            yield next_token
+        if timings is not None:
+            timings["decode_ms"] = (time.perf_counter() - t_dec0) * 1000.0
+            timings["decode_tokens"] = dec_count
