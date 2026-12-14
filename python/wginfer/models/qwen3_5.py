@@ -75,6 +75,19 @@ def _qwen3_5_partial_rotary_factor(text_config: dict[str, Any]) -> float:
     return 0.25
 
 
+def _qwen3_5_mrope_params(text_config: dict[str, Any]) -> tuple[bool, tuple[int, int, int]]:
+    rope_parameters = text_config.get("rope_parameters")
+    interleaved = True
+    section = (11, 11, 10)
+    if isinstance(rope_parameters, dict):
+        if "mrope_interleaved" in rope_parameters:
+            interleaved = bool(rope_parameters["mrope_interleaved"])
+        raw_section = rope_parameters.get("mrope_section")
+        if isinstance(raw_section, (list, tuple)) and len(raw_section) == 3:
+            section = (int(raw_section[0]), int(raw_section[1]), int(raw_section[2]))
+    return interleaved, section
+
+
 @dataclass(frozen=True)
 class Qwen3_5LayerSpec:
     index: int
@@ -103,6 +116,8 @@ class Qwen3_5TextMeta:
     linear_value_head_dim: int
     linear_conv_kernel_dim: int
     partial_rotary_factor: float
+    mrope_interleaved: bool
+    mrope_section: tuple[int, int, int]
     layer_types: tuple[str, ...]
 
 
@@ -123,6 +138,7 @@ def parse_qwen3_5_text_meta(text_config: dict[str, Any]) -> Qwen3_5TextMeta:
     dh = int(text_config.get("head_dim", hs // nh if nh else 0))
     nlayer = int(text_config.get("num_hidden_layers", 0))
     layer_types = _qwen3_5_layer_types(text_config, nlayer)
+    mrope_interleaved, mrope_section = _qwen3_5_mrope_params(text_config)
 
     return Qwen3_5TextMeta(
         dtype=DataType.BF16,
@@ -145,6 +161,8 @@ def parse_qwen3_5_text_meta(text_config: dict[str, Any]) -> Qwen3_5TextMeta:
         linear_value_head_dim=int(text_config.get("linear_value_head_dim", 0)),
         linear_conv_kernel_dim=int(text_config.get("linear_conv_kernel_dim", 0)),
         partial_rotary_factor=_qwen3_5_partial_rotary_factor(text_config),
+        mrope_interleaved=mrope_interleaved,
+        mrope_section=mrope_section,
         layer_types=layer_types,
     )
 
@@ -251,6 +269,10 @@ class Qwen3_5:
         runtime_meta.linear_value_head_dim = self.meta.linear_value_head_dim
         runtime_meta.linear_conv_kernel_dim = self.meta.linear_conv_kernel_dim
         runtime_meta.partial_rotary_factor = self.meta.partial_rotary_factor
+        runtime_meta.mrope_interleaved = self.meta.mrope_interleaved
+        runtime_meta.mrope_section_t = self.meta.mrope_section[0]
+        runtime_meta.mrope_section_h = self.meta.mrope_section[1]
+        runtime_meta.mrope_section_w = self.meta.mrope_section[2]
 
         layer_type_map = {
             "linear_attention": Qwen3_5LayerType.LINEAR_ATTENTION,
@@ -629,6 +651,99 @@ class Qwen3_5:
     def load_weights(self) -> None:
         self._ensure_runtime_ready()
 
+    def _prepare_runtime_embeds(self, inputs_embeds: Tensor | torch.Tensor) -> Tensor:
+        if isinstance(inputs_embeds, Tensor):
+            if inputs_embeds.ndim() == 3 and inputs_embeds.shape()[0] == 1:
+                return inputs_embeds.view(inputs_embeds.shape()[1], inputs_embeds.shape()[2])
+            if inputs_embeds.ndim() != 2:
+                raise ValueError(f"Expected 2D inputs_embeds, got shape {inputs_embeds.shape()}")
+            return inputs_embeds
+
+        if not isinstance(inputs_embeds, torch.Tensor):
+            raise TypeError(f"inputs_embeds must be a wginfer.Tensor or torch.Tensor, got {type(inputs_embeds).__name__}")
+
+        tensor = inputs_embeds.detach()
+        if tensor.ndim == 3 and tensor.shape[0] == 1:
+            tensor = tensor.squeeze(0)
+        if tensor.ndim != 2:
+            raise ValueError(f"Expected 2D inputs_embeds, got shape {tuple(tensor.shape)}")
+
+        target_torch_dtype = {
+            DataType.BF16: torch.bfloat16,
+            DataType.F16: torch.float16,
+            DataType.F32: torch.float32,
+        }[self.meta.dtype]
+        if tensor.dtype != target_torch_dtype:
+            tensor = tensor.to(target_torch_dtype)
+
+        matches_device = (
+            (self.device == DeviceType.CPU and tensor.device.type == "cpu")
+            or (self.device == DeviceType.NVIDIA and tensor.device.type == "cuda")
+        )
+        if matches_device:
+            if not tensor.is_contiguous():
+                tensor = tensor.contiguous()
+            if tensor.device.type == "cuda":
+                torch.cuda.current_stream(tensor.device).synchronize()
+            return Tensor.from_dlpack(tensor)
+        return self._to_wginfer_tensor(tensor, dtype=self.meta.dtype)
+
+    @staticmethod
+    def _prepare_runtime_position_ids(
+        position_ids: torch.Tensor | Sequence[int] | Sequence[Sequence[int]] | None,
+        seqlen: int,
+    ) -> list[int] | None:
+        if position_ids is None:
+            return None
+        if isinstance(position_ids, torch.Tensor):
+            pos = position_ids.detach().cpu().to(torch.int64)
+            if pos.ndim == 3 and pos.shape[1] == 1:
+                pos = pos[:, 0, :]
+            if pos.ndim == 2:
+                if tuple(pos.shape) != (3, seqlen):
+                    raise ValueError(f"Expected position_ids shape (3, {seqlen}), got {tuple(pos.shape)}")
+                return pos.reshape(-1).tolist()
+            if pos.ndim == 1:
+                if len(pos) != 3 * seqlen:
+                    raise ValueError(f"Expected flat position_ids length {3 * seqlen}, got {len(pos)}")
+                return pos.tolist()
+            raise ValueError(f"Unsupported position_ids ndim {pos.ndim}")
+
+        pos_seq = list(position_ids)
+        if len(pos_seq) == 3 and isinstance(pos_seq[0], (list, tuple)):
+            rows = [list(r) for r in pos_seq]
+            if any(len(r) != seqlen for r in rows):
+                raise ValueError(f"Expected 3 rows of length {seqlen} for position_ids")
+            return [int(x) for r in rows for x in r]
+        if len(pos_seq) != 3 * seqlen:
+            raise ValueError(f"Expected flat position_ids length {3 * seqlen}, got {len(pos_seq)}")
+        return [int(x) for x in pos_seq]
+
+    def _decode_loop(
+        self,
+        first_token: int,
+        max_new_tokens: int,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        ignore_eos: bool,
+    ):
+        next_token = int(first_token)
+        yield next_token
+
+        for _ in range(max_new_tokens - 1):
+            if not ignore_eos and next_token == self.meta.end_token:
+                break
+            next_token = int(
+                self.runtime_model.infer(
+                    [next_token],
+                    int(top_k),
+                    float(top_p),
+                    float(temperature),
+                )
+            )
+            yield next_token
+
     def generate(
         self,
         inputs: Sequence[int],
@@ -669,7 +784,7 @@ class Qwen3_5:
         max_new_tokens = max(int(max_new_tokens), 1)
         self.runtime_model.reset_cache()
 
-        next_token = int(
+        first_token = int(
             self.runtime_model.infer(
                 prompt_tokens,
                 int(top_k),
@@ -677,17 +792,76 @@ class Qwen3_5:
                 float(temperature),
             )
         )
-        yield next_token
+        yield from self._decode_loop(
+            first_token,
+            max_new_tokens=max_new_tokens,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            ignore_eos=ignore_eos,
+        )
 
-        for _ in range(max_new_tokens - 1):
-            if not ignore_eos and next_token == self.meta.end_token:
-                break
-            next_token = int(
-                self.runtime_model.infer(
-                    [next_token],
-                    int(top_k),
-                    float(top_p),
-                    float(temperature),
-                )
+    def generate_from_embeds(
+        self,
+        inputs_embeds: Tensor | torch.Tensor,
+        position_ids: torch.Tensor | Sequence[int] | Sequence[Sequence[int]] | None = None,
+        rope_delta: int = 0,
+        max_new_tokens: int = 128,
+        top_k: int = 1,
+        top_p: float = 1.0,
+        temperature: float = 1.0,
+        *,
+        ignore_eos: bool = False,
+    ) -> list[int]:
+        return list(
+            self.generate_stream_from_embeds(
+                inputs_embeds,
+                position_ids=position_ids,
+                rope_delta=rope_delta,
+                max_new_tokens=max_new_tokens,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
+                ignore_eos=ignore_eos,
             )
-            yield next_token
+        )
+
+    def generate_stream_from_embeds(
+        self,
+        inputs_embeds: Tensor | torch.Tensor,
+        position_ids: torch.Tensor | Sequence[int] | Sequence[Sequence[int]] | None = None,
+        rope_delta: int = 0,
+        max_new_tokens: int = 128,
+        top_k: int = 1,
+        top_p: float = 1.0,
+        temperature: float = 1.0,
+        *,
+        ignore_eos: bool = False,
+    ):
+        self._ensure_runtime_ready()
+        embeds = self._prepare_runtime_embeds(inputs_embeds)
+        seqlen = int(embeds.shape()[0])
+        if seqlen == 0:
+            return
+        flat_pos = self._prepare_runtime_position_ids(position_ids, seqlen)
+        max_new_tokens = max(int(max_new_tokens), 1)
+        self.runtime_model.reset_cache()
+
+        first_token = int(
+            self.runtime_model.infer_embeds(
+                embeds,
+                flat_pos,
+                int(rope_delta),
+                int(top_k),
+                float(top_p),
+                float(temperature),
+            )
+        )
+        yield from self._decode_loop(
+            first_token,
+            max_new_tokens=max_new_tokens,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            ignore_eos=ignore_eos,
+        )

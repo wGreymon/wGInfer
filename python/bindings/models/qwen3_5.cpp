@@ -6,6 +6,7 @@
 #include "models/qwen3_5/model.hpp"
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -39,6 +40,14 @@ public:
         model_->reset_cache();
     }
 
+    size_t cache_len() const {
+        return model_->cacheLen();
+    }
+
+    int64_t rope_delta() const {
+        return model_->ropeDelta();
+    }
+
     void set_weight(const std::string &name, const std::shared_ptr<PyTensor> &tensor) {
         if (!tensor) {
             throw std::invalid_argument("tensor must not be None");
@@ -63,6 +72,49 @@ public:
 
     std::shared_ptr<PyTensor> forward_logits(const std::vector<int64_t> &token_ids) {
         return std::make_shared<PyTensor>(model_->forwardLogits(token_ids.data(), token_ids.size()));
+    }
+
+    std::shared_ptr<PyTensor> forward_logits_embeds(
+        const std::shared_ptr<PyTensor> &inputs_embeds,
+        const std::optional<std::vector<int64_t>> &position_ids,
+        int64_t rope_delta) {
+        if (!inputs_embeds) {
+            throw std::invalid_argument("inputs_embeds must not be None");
+        }
+        const int64_t *pos_ptr = nullptr;
+        size_t pos_len = 0;
+        if (position_ids.has_value()) {
+            if (position_ids->empty()) {
+                throw std::invalid_argument("position_ids must not be empty when provided");
+            }
+            pos_ptr = position_ids->data();
+            pos_len = position_ids->size();
+        }
+        return std::make_shared<PyTensor>(
+            model_->forwardLogitsEmbeds(inputs_embeds->tensor(), pos_ptr, pos_len, rope_delta));
+    }
+
+    int64_t infer_embeds(
+        const std::shared_ptr<PyTensor> &inputs_embeds,
+        const std::optional<std::vector<int64_t>> &position_ids,
+        int64_t rope_delta,
+        int top_k,
+        float top_p,
+        float temperature) {
+        if (!inputs_embeds) {
+            throw std::invalid_argument("inputs_embeds must not be None");
+        }
+        const int64_t *pos_ptr = nullptr;
+        size_t pos_len = 0;
+        if (position_ids.has_value()) {
+            if (position_ids->empty()) {
+                throw std::invalid_argument("position_ids must not be empty when provided");
+            }
+            pos_ptr = position_ids->data();
+            pos_len = position_ids->size();
+        }
+        return model_->inferEmbeds(
+            inputs_embeds->tensor(), pos_ptr, pos_len, rope_delta, top_k, top_p, temperature);
     }
 
 private:
@@ -97,7 +149,11 @@ void bind_qwen3_5(py::module_ &m) {
         .def_readwrite("linear_key_head_dim", &qwen3_5::ModelMeta::linear_key_head_dim)
         .def_readwrite("linear_value_head_dim", &qwen3_5::ModelMeta::linear_value_head_dim)
         .def_readwrite("linear_conv_kernel_dim", &qwen3_5::ModelMeta::linear_conv_kernel_dim)
-        .def_readwrite("partial_rotary_factor", &qwen3_5::ModelMeta::partial_rotary_factor);
+        .def_readwrite("partial_rotary_factor", &qwen3_5::ModelMeta::partial_rotary_factor)
+        .def_readwrite("mrope_interleaved", &qwen3_5::ModelMeta::mrope_interleaved)
+        .def_readwrite("mrope_section_t", &qwen3_5::ModelMeta::mrope_section_t)
+        .def_readwrite("mrope_section_h", &qwen3_5::ModelMeta::mrope_section_h)
+        .def_readwrite("mrope_section_w", &qwen3_5::ModelMeta::mrope_section_w);
 
     py::class_<PyQwen3_5Model>(m, "Qwen3_5Model")
         .def(
@@ -109,14 +165,33 @@ void bind_qwen3_5(py::module_ &m) {
         .def("meta", &PyQwen3_5Model::meta, py::return_value_policy::reference_internal)
         .def("layer_types", &PyQwen3_5Model::layer_types, py::return_value_policy::reference_internal)
         .def("reset_cache", &PyQwen3_5Model::reset_cache, py::call_guard<py::gil_scoped_release>())
+        .def("cache_len", &PyQwen3_5Model::cache_len)
+        .def("rope_delta", &PyQwen3_5Model::rope_delta)
         .def("set_weight", &PyQwen3_5Model::set_weight, py::arg("name"), py::arg("tensor").none(false))
         .def("set_layer_weight", &PyQwen3_5Model::set_layer_weight, py::arg("name"), py::arg("layer_idx"), py::arg("tensor").none(false))
         .def("forward_logits", &PyQwen3_5Model::forward_logits, py::arg("token_ids"),
              py::call_guard<py::gil_scoped_release>())
         .def(
+            "forward_logits_embeds",
+            &PyQwen3_5Model::forward_logits_embeds,
+            py::arg("inputs_embeds").none(false),
+            py::arg("position_ids") = py::none(),
+            py::arg("rope_delta") = 0,
+            py::call_guard<py::gil_scoped_release>())
+        .def(
             "infer",
             &PyQwen3_5Model::infer,
             py::arg("token_ids"),
+            py::arg("top_k") = 1,
+            py::arg("top_p") = 1.0f,
+            py::arg("temperature") = 1.0f,
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "infer_embeds",
+            &PyQwen3_5Model::infer_embeds,
+            py::arg("inputs_embeds").none(false),
+            py::arg("position_ids") = py::none(),
+            py::arg("rope_delta") = 0,
             py::arg("top_k") = 1,
             py::arg("top_p") = 1.0f,
             py::arg("temperature") = 1.0f,

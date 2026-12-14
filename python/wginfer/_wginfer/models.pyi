@@ -85,6 +85,10 @@ class Qwen3_5Meta:
     linear_value_head_dim: int
     linear_conv_kernel_dim: int
     partial_rotary_factor: float
+    mrope_interleaved: bool
+    mrope_section_t: int
+    mrope_section_h: int
+    mrope_section_w: int
     def __init__(self) -> None: ...
 
 
@@ -99,12 +103,29 @@ class Qwen3_5Model:
     def meta(self) -> Qwen3_5Meta: ...
     def layer_types(self) -> list[Qwen3_5LayerType]: ...
     def reset_cache(self) -> None: ...
+    def cache_len(self) -> int: ...
+    def rope_delta(self) -> int: ...
     def set_weight(self, name: str, tensor: Tensor) -> None: ...
     def set_layer_weight(self, name: str, layer_idx: int, tensor: Tensor) -> None: ...
     def forward_logits(self, token_ids: Sequence[int]) -> Tensor: ...
+    def forward_logits_embeds(
+        self,
+        inputs_embeds: Tensor,
+        position_ids: Sequence[int] | None = None,
+        rope_delta: int = 0,
+    ) -> Tensor: ...
     def infer(
         self,
         token_ids: Sequence[int],
+        top_k: int = 1,
+        top_p: float = 1.0,
+        temperature: float = 1.0,
+    ) -> int: ...
+    def infer_embeds(
+        self,
+        inputs_embeds: Tensor,
+        position_ids: Sequence[int] | None = None,
+        rope_delta: int = 0,
         top_k: int = 1,
         top_p: float = 1.0,
         temperature: float = 1.0,
