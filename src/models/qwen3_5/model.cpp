@@ -5,6 +5,7 @@
 #include "../../utils.hpp"
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/qwen3_5_ops_nvidia.cuh"
+#include "nvidia/vision_ops_nvidia.cuh"
 #include "../../ops/argmax/nvidia/argmax_nvidia.cuh"
 #include "../../ops/gated_rms_norm/nvidia/gated_rms_norm_nvidia.cuh"
 #endif
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -1451,6 +1453,94 @@ int64_t Model::inferEmbeds(
 
     tensor_t last_logits = logits->slice(0, logits->shape()[0] - 1, logits->shape()[0])->view({_meta.voc});
     return models::sample_from_logits(tensorToHostF32(last_logits), top_k, top_p, temperature);
+}
+
+tensor_t Model::buildMultimodalEmbeds(
+    const int64_t *token_ids,
+    size_t ntoken,
+    tensor_t image_embeds,
+    int64_t image_token_id,
+    tensor_t video_embeds,
+    int64_t video_token_id) const {
+    CHECK_ARGUMENT(token_ids != nullptr, "Qwen3.5 buildMultimodalEmbeds: token_ids must not be null");
+    CHECK_ARGUMENT(ntoken > 0, "Qwen3.5 buildMultimodalEmbeds: ntoken must be positive");
+    CHECK_ARGUMENT(
+        image_token_id < 0 || video_token_id < 0 || image_token_id != video_token_id,
+        "Qwen3.5 buildMultimodalEmbeds: image_token_id and video_token_id must be distinct");
+    ASSERT(_weights.in_embed != nullptr, "Qwen3.5 buildMultimodalEmbeds: missing in_embed weight");
+
+    auto validate_mm = [&](const tensor_t &t, const char *name) {
+        if (!t) {
+            return;
+        }
+        CHECK_ARGUMENT(t->ndim() == 2, std::string(name) + " must be a 2D tensor");
+        CHECK_ARGUMENT(t->shape()[1] == _meta.hs, std::string(name) + " hidden_size mismatch");
+        CHECK_ARGUMENT(t->dtype() == _meta.dtype, std::string(name) + " dtype mismatch");
+        CHECK_ARGUMENT(
+            t->deviceType() == _device_type && t->deviceId() == _device_id,
+            std::string(name) + " device mismatch");
+        CHECK_ARGUMENT(t->isContiguous(), std::string(name) + " must be contiguous");
+    };
+    validate_mm(image_embeds, "image_embeds");
+    validate_mm(video_embeds, "video_embeds");
+
+    std::vector<int64_t> safe_tokens(token_ids, token_ids + ntoken);
+    std::vector<int64_t> image_positions;
+    std::vector<int64_t> video_positions;
+    for (size_t i = 0; i < ntoken; ++i) {
+        if (image_token_id >= 0 && safe_tokens[i] == image_token_id) {
+            image_positions.push_back(static_cast<int64_t>(i));
+            safe_tokens[i] = 0;
+        } else if (video_token_id >= 0 && safe_tokens[i] == video_token_id) {
+            video_positions.push_back(static_cast<int64_t>(i));
+            safe_tokens[i] = 0;
+        }
+    }
+
+    const size_t img_rows = image_embeds ? image_embeds->shape()[0] : 0;
+    const size_t vid_rows = video_embeds ? video_embeds->shape()[0] : 0;
+    CHECK_ARGUMENT(
+        image_positions.size() == img_rows,
+        "Qwen3.5 buildMultimodalEmbeds: image placeholder token count does not match image_embeds rows");
+    CHECK_ARGUMENT(
+        video_positions.size() == vid_rows,
+        "Qwen3.5 buildMultimodalEmbeds: video placeholder token count does not match video_embeds rows");
+
+    wginfer::core::context().setDevice(_device_type, _device_id);
+    tensor_t ids_dev = makeTensor({ntoken}, WGINFER_DTYPE_I64);
+    ids_dev->load(safe_tokens.data());
+    tensor_t out = makeTensor({ntoken, _meta.hs}, _meta.dtype);
+    ops::embedding(out, ids_dev, _weights.in_embed);
+
+    const size_t row_bytes = _meta.hs * out->elementSize();
+    auto scatter = [&](const tensor_t &mm, const std::vector<int64_t> &positions) {
+        if (!mm || positions.empty()) {
+            return;
+        }
+#ifdef ENABLE_NVIDIA_API
+        if (_device_type == WGINFER_DEVICE_NVIDIA) {
+            tensor_t idx_dev = makeTensor({positions.size()}, WGINFER_DTYPE_I64);
+            idx_dev->load(positions.data());
+            nvidia::scatter_rows(
+                out->data(),
+                mm->data(),
+                reinterpret_cast<const int64_t *>(idx_dev->data()),
+                positions.size(),
+                row_bytes);
+            return;
+        }
+#endif
+        for (size_t k = 0; k < positions.size(); ++k) {
+            std::memcpy(
+                out->data() + static_cast<size_t>(positions[k]) * row_bytes,
+                mm->data() + k * row_bytes,
+                row_bytes);
+        }
+    };
+
+    scatter(image_embeds, image_positions);
+    scatter(video_embeds, video_positions);
+    return out;
 }
 
 } // namespace wginfer::models::qwen3_5

@@ -244,6 +244,13 @@ public:
     void reset_cache();
     size_t cacheLen() const;
     int64_t ropeDelta() const;
+    tensor_t buildMultimodalEmbeds(
+        const int64_t *token_ids,
+        size_t ntoken,
+        tensor_t image_embeds = nullptr,
+        int64_t image_token_id = -1,
+        tensor_t video_embeds = nullptr,
+        int64_t video_token_id = -1) const;
     tensor_t forwardLogits(const int64_t *token_ids, size_t ntoken);
     tensor_t forwardLogitsEmbeds(
         tensor_t inputs_embeds,
