@@ -7,11 +7,20 @@
 ### 核心能力
 
 - **跨平台 C++ 推理运行时**：统一的设备运行时抽象、张量/存储管理、推理工作区复用与前向调度，支持 `CPU`、`NVIDIA CUDA` 与 `MetaX`。
-- **双主力模型家族深度优化（纯文本主链 + KV / 状态管理 + 完整采样）**：
+- **双主力模型家族深度优化（纯文本主链 + `Qwen3.5` 原生多模态）**：
   - **`Qwen2`（以 `DeepSeek-R1-Distill-Qwen-1.5B` 验证）**：完整 C++ 推理主链、单请求 **Paged KV Cache**、自研 Tensor Core **FlashAttention Prefill**（`dh=64/128`）、**Paged Split-KV Flash-Decoding**、**Persistent CUDA Graph Decode**，以及 greedy / top-k / top-p / temperature 采样与 `Transformers` token 对齐。
-  - **`Qwen3.5`（`text-only` 路径，已验证 `Qwen3.5-2B` / `Qwen3.5-4B`）**：原生支持 `Gated DeltaNet (linear_attention)` 与 `Full Attention (dh=256, partial RoPE)` 混合架构（自动跳过多模态 `vision_tower` 与 `mtp` 权重）；自研 **Chunked Tensor Core GDN Prefill**、融合 **GDN Decode**（`conv1d + QK-L2Norm + 递推状态更新 + Gated RMSNorm`）、4-warp `cp.async` Tensor Core **FlashAttention (`dh=256`)**、融合 **Decode GEMV 算子族**（`gate+up+SwiGLU` / `proj+Add+RMSNorm` / 单阶段 `lm_head+argmax`），以及 **Persistent CUDA Graph Decode**（将单步内核启动数由 `252` 压减至 `134`）。
+  - **`Qwen3.5`（支持纯文本 `Qwen3.5-2B` / `Qwen3.5-4B` 与原生多模态 `Qwen3.5-2B`）**：原生支持 `Gated DeltaNet (linear_attention)` 与 `Full Attention (dh=256, partial RoPE)` 混合架构；自研 24 层 C++/CUDA ViT（SM89 Tensor Core `16×64` 变长 FlashAttention + PatchMerger + GPU Embed Scatter）与 **3D interleaved M-RoPE / `rope_delta` Persistent CUDA Graph Decode**，支持单图、多图与视频推理（保留 `load_vision=False` 纯文本模式，自动跳过 `mtp` 权重）；自研 **Chunked Tensor Core GDN Prefill**、融合 **GDN Decode**（`conv1d + QK-L2Norm + 递推状态更新 + Gated RMSNorm`）、4-warp `cp.async` Tensor Core **FlashAttention (`dh=256`)**、融合 **Decode GEMV 算子族**（`gate+up+SwiGLU` / `proj+Add+RMSNorm` / 单阶段 `lm_head+argmax`），Persistent CUDA Graph 将 Decode 单步内核启动数由 `252` 压减至 `134`。
 - **SM89 实测达到工业级引擎水平**：在 **RTX 4060 Laptop（SM 8.9, BF16, concurrency=1）** 上，Decode 端到端有效显存带宽利用率达 **91.9%–94.2%**（硬件理论峰值 `256.03 GB/s`）；在 `1k/1k`、`1k/8k`、`8k/1k` 三个典型场景下，`Qwen3.5-2B` 全面超越 `SGLang 0.5.23`（3-0 领先）并相比 `Hugging Face Transformers` 获得 **2.39x–2.40x** 加速，`DeepSeek-R1-Distill-Qwen-1.5B` 吞吐、TPOT 与 P99 ITL 均超越或追平 `SGLang 0.5.23` 并相比 `Transformers` 获得 **1.80x–2.08x** 加速。
-- **工程与服务生态**：内置高精度 token 对齐测试、C++ 单元测试（CTest）、Serving 风格延迟/吞吐基准脚本（`E2EL / TTFT / TPOT / P99 ITL`）以及基于 FastAPI 的本地 Web 聊天服务与 CLI 客户端。
+- **工程与服务生态**：内置高精度 token 对齐测试、多模态 L2 数值对齐与 SGLang 官方套件（`gsm8k` / `mmmu`）L4 精度验证、C++ 单元测试（CTest）、Serving 风格延迟/吞吐基准脚本（`E2EL / TTFT / TPOT / P99 ITL`）以及 OpenAI 兼容多模态聊天服务（`/v1/chat/completions` + `/v1/models`）与 CLI / Web 客户端。
+
+### 多模态能力与服务范围
+
+- **原生 C++/CUDA 视觉路径**：完整实现 24 层 Qwen3.5 ViT（PatchEmbed、2D Vision RoPE、SM89 Tensor Core `16×64` 变长 FlashAttention、2×2 PatchMerger、GPU Embed Scatter）、3D interleaved M-RoPE 索引以及基于 `rope_delta` 的 Persistent CUDA Graph Decode。
+- **支持输入模态**：单图、多图及视频（帧列表、numpy `[T, H, W, 3]` 或 `GIF / WebP / APNG` 动图）。
+- **OpenAI 兼容多模态服务（[`app/chat_server.py`](app/chat_server.py)）**：
+  - 提供 `POST /v1/chat/completions`（流式 / 非流式，支持 `temperature=0.0` 自动映射为 greedy、`chat_template_kwargs`）与 `GET /v1/models`。
+  - 支持 `image_url`（`data:` base64 / `file://` / 本地路径 / `http(s)`）、`image`、`video`、`video_url`；对纯文本模型发送多模态请求会返回 HTTP `400`。
+  - 默认 `--max-image-pixels 1003520` 对超大分辨率图像按总像素等比限幅，避免在 8 GiB 显存上 OOM（设为 `0` 可关闭）。
 
 ---
 
@@ -60,19 +69,22 @@
 
 ---
 
-## NVIDIA Benchmark（`wGInfer` vs `SGLang` vs `Transformers`）
-
-### 测试环境与测试口径
+## NVIDIA Benchmark（RTX 4060 SM 8.9）
 
 - **硬件**：`NVIDIA GeForce RTX 4060 Laptop GPU`（8 GiB GDDR6, SM 8.9, 256.03 GB/s）
-- **软件版本**：`CUDA 13.0.88`、`PyTorch 2.14.1+cu130`、`Transformers 5.19.0`、`SGLang 0.5.23`（`--attention-backend flashinfer --sampling-backend flashinfer`）
-- **测试参数**：BF16 精度、单并发（`concurrency=1`）、Greedy 解码（`top_k=1, top_p=1.0, temperature=1.0`）、固定随机输入（`--dataset random --seed 42 --ignore-eos`）
-- **测试用例**：`1k/1k`（`ISL=1024, OSL=1024`）、`1k/8k`（`ISL=1024, OSL=8192`）、`8k/1k`（`ISL=8192, OSL=1024`）
+- **软件版本**：`CUDA 13.0.88`、`PyTorch 2.14.1+cu130`、`Transformers 5.19.0`、`SGLang 0.5.23`
+
+### 1. 性能测试
+
+#### 1.1 纯文本（`wGInfer` vs `SGLang` vs `Transformers`）
+
+- **测试口径**：BF16 精度、单并发（`concurrency=1`）、Greedy 解码（`top_k=1, top_p=1.0, temperature=1.0`）、固定随机输入（`--dataset random --seed 42 --ignore-eos`），`SGLang 0.5.23` 启用 `--attention-backend flashinfer --sampling-backend flashinfer`。
+- **测试用例**：`1k/1k`（`ISL=1024, OSL=1024`）、`1k/8k`（`ISL=1024, OSL=8192`）、`8k/1k`（`ISL=8192, OSL=1024`）。
 - **公平性备注**：
   - `wGInfer` 与 `SGLang 0.5.23` 在三个场景上均采用相同的 `--warmup 1 --repeat 2` 全长预热与两次测量。
   - `Transformers` 基线使用相同 `seed=42` 输入：在 `1k/1k` 与 `8k/1k` 上执行 `osl=16` 短预热 + `--repeat 2` 测量；在耗时较长的 `1k/8k` 上执行 `osl=16` 短预热 + `--repeat 1` 完整 `8192` 步采样。另注当前环境中未安装 `causal_conv1d` 与 `flash-linear-attention`，故 `Transformers` 的 `Qwen3.5` 线性注意力层回退至其 PyTorch 参考实现。
 
-### 1. `Qwen3.5-2B` 三方对比结果（BF16）
+##### `Qwen3.5-2B` 三方对比结果（BF16）
 
 | Case (`ISL / OSL`) | 推理引擎 | Output (tok/s) | Mean E2E (ms) | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | `wGInfer` 对比加速 / 降延 |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -88,7 +100,7 @@
 
 > 小结：`wGInfer` 在 `Qwen3.5-2B` 的全部三个测试点、五项核心指标上实现 **3-0 全面领先 `SGLang 0.5.23`**，相对 `Transformers` 达到 **2.39x–2.40x** 端到端加速。
 
-### 2. `DeepSeek-R1-Distill-Qwen-1.5B`（`Qwen2`）三方对比结果（BF16）
+##### `DeepSeek-R1-Distill-Qwen-1.5B`（`Qwen2`）三方对比结果（BF16）
 
 | Case (`ISL / OSL`) | 推理引擎 | Output (tok/s) | Mean E2E (ms) | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | `wGInfer` 对比加速 / 降延 |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -104,7 +116,7 @@
 
 > 小结：`wGInfer` 在 `DeepSeek-R1-Distill-Qwen-1.5B` 上全场景吞吐、E2E、TPOT 与 P99 ITL 稳定领先 `SGLang 0.5.23`，相对 `Transformers` 达到 **1.80x–2.08x** 端到端加速。
 
-### 基准复现命令
+纯文本基准复现命令：
 
 ```bash
 # 运行 wGInfer 对比 Transformers（脚本自动识别 Qwen2 / Qwen3.5）
@@ -118,11 +130,60 @@ PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device
 PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device nvidia --model ~/models/Qwen3.5-2B --isl 8192 --osl 1024 --ignore-eos --warmup 1 --repeat 2 --seed 42
 ```
 
+#### 1.2 多模态（`Qwen3.5-2B`, `wGInfer` vs `Transformers`）
+
+通过 [`test/benchmark_multimodal.py`](test/benchmark_multimodal.py) 实测四种典型多模态输入（`OSL=128`, `warmup=1`, `repeat=3`, `--ignore-eos`）：
+
+| Case | Visual / Prompt Tokens | ViT (ms) | Prefill (ms) | `wGInfer` TTFT (ms) | `HF` TTFT (ms) | `wGInfer` TPOT (ms) | `HF` TPOT (ms) | `wGInfer` E2E (ms) | `HF` E2E (ms) | E2E 加速比 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `img_448x336` | `140 / 162` | 59.87 | 76.28 | **137.32** | 242.27 | **21.58** | 74.77 | **2877.52** | 9738.07 | **3.38x** |
+| `img_1024x768` | `768 / 791` | 357.46 | 190.00 | 549.59 | **455.37** | **21.47** | 58.40 | **3276.10** | 7872.10 | **2.40x** |
+| `multi_img_2` | `236 / 265` | 82.09 | 85.11 | **168.06** | 303.24 | **21.47** | 78.84 | **2895.24** | 10315.36 | **3.56x** |
+| `video_8f` | `98 / 138` | 36.63 | 58.16 | **96.12** | 350.42 | **21.46** | 75.90 | **2821.79** | 9989.16 | **3.54x** |
+
+> 注：
+> 1. **功耗与显存频率状态**：本表测于笔记本 **`P4` 状态（约 `29–40W`，`6001 MHz` GDDR6）**（`wGInfer` 与 `Transformers` 均在同一状态下运行），与上文 `8001 MHz` 纯文本表格处于不同功率档位。
+> 2. **SM89 Tensor Core ViT FlashAttention 收益**：引入 4-warp `16×64` Tensor Core `vision_varlen_attention_tc64_kernel` 后，高分辨率 `img_1024x768`（`3072` ViT patches）ViT 阶段耗时由标量版的 `2368.45 ms` 降至 **`357.46 ms`（`6.63x`）**。
+> 3. **纯文本零回退验证**：同一 `P4 @ 6001 MHz` 状态下运行纯文本 `1k/1k`，`load_vision=False`（`TPOT = 21.15 ms`）与 `load_vision=True`（`TPOT = 21.22 ms`）几乎完全一致，仍达到当前活跃 DRAM 峰值（`192.03 GB/s`）的 **94.1%**。
+
+多模态基准复现命令：
+
+```bash
+PYTHONPATH=python python test/benchmark_multimodal.py --device nvidia --model ~/models/Qwen3.5-2B --osl 128 --warmup 1 --repeat 3 --ignore-eos
+```
+
+### 2. 精度验证（任务级）
+
+直接使用环境内安装的 **`SGLang 0.5.23` 官方评测套件**（`python -m sglang.test.run_eval`）通过 OpenAI `/v1/chat/completions` 接口，按**纯文本**与**带视觉**分开对 `wGInfer` 与 `SGLang 0.5.23` 进行同口径任务级精度验证（`Qwen3.5-2B`, BF16）：
+
+| 评测维度 | Benchmark（样本数） | 推理引擎 | Score (正确题数) | Total Latency (s) | Output Throughput (token/s) | 逐题一致性（`wGInfer` vs `SGLang`） |
+|---|---|---|---:|---:|---:|---|
+| **纯文本** | `gsm8k`（30 题，5-shot） | **`wGInfer`** | **`0.767`** (`23/30`) | 120.648 | 61.352 | `10/30` 回复完全一致，**`27/30` 判分一致** |
+| 纯文本 | `gsm8k`（30 题，5-shot） | `SGLang 0.5.23` | `0.667` (`20/30`) | **112.870** | **61.620** | （`20` 均对，`7` 均错，`3` 仅 `wGInfer` 对） |
+| **带视觉** | `mmmu`（30 题，VLM） | **`wGInfer`** | `0.467` (`14/30`) | **217.238** | **62.360**（**+10.6%**） | `5/30` 回复完全一致，**`27/30` 判分一致** |
+| 带视觉 | `mmmu`（30 题，VLM） | `SGLang 0.5.23` | **`0.500`** (`15/30`) | 231.885 | 56.381 | （`13` 均对，`14` 均错，`1` 仅 `wGInfer` 对，`2` 仅 `SGLang` 对） |
+
+> 评测口径与 GPU 状态说明：
+> - **统一采样与模板参数**：`--num-threads 1 --max-tokens 512 --temperature 0.0 --chat-template-kwargs '{"enable_thinking": false}'`。
+> - **MMMU 离线子集口径**：`MMMUVLMEval` 将 `MMMU/MMMU` 各学科按 `id` 字典序排列并取 `order[:30]`，对应 `Accounting` 验证集全部 30 题（与完整 30 学科拼接排序的 `order[:30]` 完全一致，离线通过 `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1` 加载）；30 张图片最大尺寸为 `741×619`（`458,679 px`），**`0/30` 触发 `--max-image-pixels 1003520` 缩放**。
+> - **服务配置与显存占用**：`SGLang 0.5.23` 启动参数为 `--attention-backend flashinfer --sampling-backend flashinfer --mem-fraction-static 0.72 --max-running-requests 1 --context-length 8192 --cuda-graph-max-bs-decode 1 --trust-remote-code`（多模态视觉注意力默认使用 `triton_attn`）；`wGInfer` 与 `SGLang` 闲置常驻显存分别为 **`4518 MiB`** 与 `6201 MiB`，负载态 GPU 实测运行于 **`P0 @ 8001 MHz`**。
+
+任务级精度验证复现命令：
+
+```bash
+# 启动 OpenAI 兼容多模态聊天服务（示例端口 18088）
+PYTHONPATH=python python app/chat_server.py --model-type qwen3_5 --device nvidia --model ~/models/Qwen3.5-2B --host 127.0.0.1 --port 18088 --served-model-name Qwen3.5-2B
+
+# 使用 SGLang 官方 sglang.test.run_eval 分别运行纯文本 gsm8k 与视觉 mmmu（30 题）
+python -m sglang.test.run_eval --base-url http://127.0.0.1:18088 --model Qwen3.5-2B --eval-name gsm8k --gsm8k-data-path <path/to/gsm8k_test.jsonl> --num-examples 30 --num-threads 1 --max-tokens 512 --temperature 0.0 --chat-template-kwargs '{"enable_thinking": false}'
+HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 python -m sglang.test.run_eval --base-url http://127.0.0.1:18088 --model Qwen3.5-2B --eval-name mmmu --num-examples 30 --num-threads 1 --max-tokens 512 --temperature 0.0 --chat-template-kwargs '{"enable_thinking": false}'
+```
+
 ---
 
 ## Roadmap
 
-当前长期维护和持续优化两条模型路线：`Qwen2`（`DeepSeek-R1-Distill-Qwen-1.5B`）与 `Qwen3.5`（`Qwen3.5-2B` / `Qwen3.5-4B` `text-only` 推理路径）。
+当前长期维护和持续优化两条模型路线：`Qwen2`（`DeepSeek-R1-Distill-Qwen-1.5B`）与 `Qwen3.5`（`Qwen3.5-2B` / `Qwen3.5-4B` 纯文本 + `Qwen3.5-2B` 原生多模态推理路径）。
 
 优先级：`P0` 核心主链与正确性 / `P1` 调度与服务能力 / `P2` 中长期演进。
 状态：`✅` 已具备 / `△` 部分具备，仍需补齐 / `❌` 尚未开始或当前未落地。
@@ -136,7 +197,7 @@ PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device
 | Python bindings | P0 | ✅ | `pybind11` 接口，支持流式生成与采样参数 |
 | 自动化测试体系 | P0 | ✅ | CTest / Runtime / 算子单测 / Paged Attention / 模型对齐测试完备 |
 | Memory reuse / workspace | P0 | ✅ | Qwen2 / Qwen3.5 静态 workspace 复用 + Persistent CUDA Graph |
-| Benchmark / CLI / Web / Chat Server | P1 | ✅ | 离线基准脚本、OpenAI 兼容服务、Web 与 CLI 已具备 |
+| Benchmark / CLI / Web / Chat Server | P1 | ✅ | 离线基准脚本、OpenAI 兼容多模态聊天服务（`/v1/models`）、Web 与 CLI 已具备 |
 | Paged Attention | P2 | △ | 单请求 Paged KV Cache 与 Paged Flash-Decoding 已落地，多请求块调度待服务引擎接入 |
 | Engine / Scheduler abstraction | P1 | ❌ | 后续可对齐 `vLLM` / `SGLang` 风格的请求调度与执行引擎 |
 | Request state management | P1 | ❌ | 需要为多请求并发、暂停 / 恢复、流式输出维护统一状态 |
@@ -151,9 +212,9 @@ PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device
 | Topic | Priority | Status | Notes |
 |---|---|:---:|---|
 | Embedding / Linear / Add / Argmax | P0 | ✅ | CPU / NVIDIA / MetaX 基础算子完备（NVIDIA 稠密矩阵复用 cuBLASLt） |
-| RMSNorm / RoPE / SwiGLU | P0 | ✅ | 已覆盖 `Qwen2` 与 `Qwen3.5`（含 partial mRoPE）主路径 |
+| RMSNorm / RoPE / SwiGLU | P0 | ✅ | 已覆盖 `Qwen2` 与 `Qwen3.5`（含 partial 3D interleaved M-RoPE）主路径 |
 | Self-Attention / GQA | P0 | ✅ | Tensor Core FlashAttention Prefill & Split-KV / Paged Flash-Decoding |
-| Qwen3.5 相关算子 | P0 | ✅ | Causal Conv1D / Chunked GDN Prefill / 融合 GDN Decode / Gated RMSNorm |
+| Qwen3.5 相关算子 | P0 | ✅ | Causal Conv1D / Chunked GDN Prefill / 融合 GDN Decode / Gated RMSNorm / ViT Tensor Core FlashAttention / PatchMerger / Embed Scatter |
 | 更高阶 Fused Ops | P1 | ✅ | Decode 阶段融合 GEMV（SwiGLU / Add+RMSNorm / 1-stage Argmax）与线性注意力融合已落地 |
 | CUDA Kernel 持续优化 | P1 | △ | SM89 单并发已达 91.9%–94.2% DRAM 峰值；多并发批处理及 `dh=256` Prefill 寄存器压力仍可继续优化 |
 | Quantization format support | P1 | △ | 已接入第一版离线量化模块 |
@@ -169,11 +230,12 @@ PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device
 | `Qwen2` | Transformers 对齐 | P0 | ✅ | 与 Hugging Face Transformers 严格对齐输出 token |
 | `Qwen2` | KV Cache Decode（Paged） | P0 | ✅ | Paged KV Cache + Paged Flash-Decoding + CUDA Graph |
 | `Qwen2` | SM89 性能优化 | P1 | ✅ | `1k/1k`、`1k/8k`、`8k/1k` 吞吐全面追平/超越 `SGLang` |
-| `Qwen3.5` | Config 解析与层类型识别 | P0 | ✅ | `linear_attention` / `full_attention` 混合结构，自动跳过 `vision` 与 `mtp` |
+| `Qwen3.5` | Config 解析与层类型识别 | P0 | ✅ | `linear_attention` / `full_attention` 混合结构，按需/可选加载 `vision`（`load_vision=False`），自动跳过 `mtp` |
 | `Qwen3.5` | C++ 主推理链路与对齐 | P0 | ✅ | 全 C++ 后端 + CUDA Graph，`Qwen3.5-2B/4B` 多步 greedy 与 HF 严格对齐 |
 | `Qwen3.5` | Cache / 状态管理 | P0 | ✅ | full-attention KV cache 与 linear-attention conv/recurrent state 管理 |
 | `Qwen3.5` | SM89 性能优化 | P1 | ✅ | `1k/1k`、`1k/8k`、`8k/1k` 全部指标 3-0 超越 `SGLang 0.5.23` |
-| `Qwen3.5` | 量化推理 / 多模态支持 | P2 | ❌ | 当前专注于纯文本高性价比 BF16 推理，暂不接入量化与 vision tower |
+| `Qwen3.5` | 多模态支持（图像 / 多图 / 视频） | P1 | ✅ | 原生 C++/CUDA ViT + Tensor Core FlashAttention + 3D M-RoPE + OpenAI 服务，完成 L2 对齐与 L4 `gsm8k`/`mmmu` 评测 |
+| `Qwen3.5` | 量化推理支持 | P2 | ❌ | 后续接入 W4A16 / FP8 等量化权重推理路径 |
 
 ---
 
@@ -296,10 +358,17 @@ PYTHONPATH=python python test/test_infer.py --model-type qwen2 --device metax --
 
 ### Qwen3.5 text-only verification
 
-当前 `Qwen3.5` 主要支持 `text-only` 路径，验证命令示例：
-
 ```bash
 PYTHONPATH=python python test/test_infer.py --model-type qwen3_5 --device nvidia --model ~/models/Qwen3.5-2B --prompt "你好，请简单介绍一下你自己" --max_steps 32 --test
+```
+
+### Qwen3.5 多模态对齐验证
+
+用于本地模型前向数值与输出对齐回归检查（benchmark 与任务级精度评测命令见 `## NVIDIA Benchmark`）：
+
+```bash
+# 端到端图像 / 多图 / 视频对齐（vs Hugging Face Transformers）
+PYTHONPATH=python python test/test_multimodal_infer.py --device nvidia --model ~/models/Qwen3.5-2B --test
 ```
 
 ## Web Demo
