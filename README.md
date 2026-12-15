@@ -130,26 +130,48 @@ PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device
 PYTHONPATH=python python test/benchmark_infer.py --backend-only wginfer --device nvidia --model ~/models/Qwen3.5-2B --isl 8192 --osl 1024 --ignore-eos --warmup 1 --repeat 2 --seed 42
 ```
 
-#### 1.2 多模态（`Qwen3.5-2B`, `wGInfer` vs `Transformers`）
+#### 1.2 多模态（`Qwen3.5-2B`, `wGInfer` vs `SGLang` vs `Transformers`）
 
-通过 [`test/benchmark_multimodal.py`](test/benchmark_multimodal.py) 实测四种典型多模态输入（`OSL=128`, `warmup=1`, `repeat=3`, `--ignore-eos`）：
+- **测试口径**：BF16 精度、单并发（`concurrency=1`）、Greedy 解码、固定生成 `OSL=128`（`--warmup 1 --repeat 3 --ignore-eos --include-preprocess`）；三方均从内存 `PIL.Image` / `np.ndarray` 起计并包含 `AutoProcessor` 预处理耗时（无 HTTP 与 base64 编解码开销）。
+- **引擎配置与硬件状态**：`SGLang 0.5.23` 使用 `sglang.Engine`（`disable_radix_cache=True`、`stream_interval=1`、`attention_backend=flashinfer`、`sampling_backend=flashinfer`、`cuda_graph_max_bs_decode=1`）。三轮引擎之间均冷却 **`60 s`**，实测全部处于 **`P0 @ 8001 MHz`**（`wGInfer` 起始 `41°C` / 负载 `51–59°C`；`SGLang` 起始 `43°C` / 负载 `60–66°C`；`Transformers` 起始 `45°C` / 负载 `53–64°C`）。
 
-| Case | Visual / Prompt Tokens | ViT (ms) | Prefill (ms) | `wGInfer` TTFT (ms) | `HF` TTFT (ms) | `wGInfer` TPOT (ms) | `HF` TPOT (ms) | `wGInfer` E2E (ms) | `HF` E2E (ms) | E2E 加速比 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `img_448x336` | `140 / 162` | 59.87 | 76.28 | **137.32** | 242.27 | **21.58** | 74.77 | **2877.52** | 9738.07 | **3.38x** |
-| `img_1024x768` | `768 / 791` | 357.46 | 190.00 | 549.59 | **455.37** | **21.47** | 58.40 | **3276.10** | 7872.10 | **2.40x** |
-| `multi_img_2` | `236 / 265` | 82.09 | 85.11 | **168.06** | 303.24 | **21.47** | 78.84 | **2895.24** | 10315.36 | **3.56x** |
-| `video_8f` | `98 / 138` | 36.63 | 58.16 | **96.12** | 350.42 | **21.46** | 75.90 | **2821.79** | 9989.16 | **3.54x** |
+| Case (`Vis / Prompt`) | 推理引擎 | Output (tok/s) | Mean E2E (ms) | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | `wGInfer` 对比加速 / 降延 |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`img_448x336`** (`140 / 162`) | **`wGInfer`** | **62.00** | **2064.60** | 66.16 | **15.74** | **15.88** | — |
+| `img_448x336` (`140 / 162`) | `SGLang 0.5.23` | 56.83 | 2252.25 | **63.06** | 17.24 | 18.07 | 吞吐 **+9.09%**，TPOT **-8.71%**，P99 ITL **-12.13%**（TTFT `+4.91%`） |
+| `img_448x336` (`140 / 162`) | `Transformers` | 23.04 | 5554.52 | 125.76 | 42.75 | 49.29 | **2.69x** 吞吐，TTFT **1.90x** 更快，P99 ITL **3.10x** 更低 |
+| **`img_1024x768`** (`768 / 791`) | **`wGInfer`** | **55.54** | **2304.66** | 303.00 | **15.76** | **15.91** | — |
+| `img_1024x768` (`768 / 791`) | `SGLang 0.5.23` | 54.93 | 2330.39 | **142.03** | 17.23 | 18.04 | 吞吐 **+1.12%**，TPOT **-8.53%**，P99 ITL **-11.77%**（TTFT `+113.33%`） |
+| `img_1024x768` (`768 / 791`) | `Transformers` | 15.53 | 8244.04 | 384.19 | 61.89 | 75.21 | **3.58x** 吞吐，TTFT **1.27x** 更快，P99 ITL **4.73x** 更低 |
+| **`multi_img_2`** (`236 / 265`) | **`wGInfer`** | **61.00** | **2098.49** | 102.79 | **15.71** | **15.86** | — |
+| `multi_img_2` (`236 / 265`) | `SGLang 0.5.23` | 56.52 | 2264.51 | **81.67** | 17.19 | 17.89 | 吞吐 **+7.91%**，TPOT **-8.57%**，P99 ITL **-11.35%**（TTFT `+25.86%`） |
+| `multi_img_2` (`236 / 265`) | `Transformers` | 23.16 | 5527.94 | 143.40 | 42.40 | 63.53 | **2.63x** 吞吐，TTFT **1.39x** 更快，P99 ITL **4.01x** 更低 |
+| **`video_8f`** (`98 / 138`) | **`wGInfer`** | **62.26** | **2056.01** | **61.30** | **15.71** | **15.82** | — |
+| `video_8f` (`98 / 138`) | `SGLang 0.5.23` | `N/A*` | `N/A*` | `N/A*` | `N/A*` | `N/A*` | — |
+| `video_8f` (`98 / 138`) | `Transformers` | 22.04 | 5807.89 | 120.60 | 44.78 | 68.11 | **2.82x** 吞吐，TTFT **1.97x** 更快，P99 ITL **4.31x** 更低 |
+
+`wGInfer` 多模态 TTFT 阶段耗时拆解（`P0 @ 8001 MHz`）：
+
+| Case (`Vis / Prompt`) | `prep` (ms) | `ViT` (ms) | `scatter` (ms) | `Prefill` (ms) | TTFT 合计 (ms) |
+|---|---:|---:|---:|---:|---:|
+| `img_448x336` (`140 / 162`) | 13.93 | 21.09 | 0.18 | 30.62 | 66.16 |
+| `img_1024x768` (`768 / 791`) | 22.65 | 180.56 | 0.84 | 98.20 | 303.00 |
+| `multi_img_2` (`236 / 265`) | 27.88 | 32.85 | 0.29 | 41.43 | 102.79 |
+| `video_8f` (`98 / 138`) | 15.62 | 15.63 | 0.33 | 29.44 | 61.30 |
 
 > 注：
-> 1. **功耗与显存频率状态**：本表测于笔记本 **`P4` 状态（约 `29–40W`，`6001 MHz` GDDR6）**（`wGInfer` 与 `Transformers` 均在同一状态下运行），与上文 `8001 MHz` 纯文本表格处于不同功率档位。
-> 2. **SM89 Tensor Core ViT FlashAttention 收益**：引入 4-warp `16×64` Tensor Core `vision_varlen_attention_tc64_kernel` 后，高分辨率 `img_1024x768`（`3072` ViT patches）ViT 阶段耗时由标量版的 `2368.45 ms` 降至 **`357.46 ms`（`6.63x`）**。
-> 3. **纯文本零回退验证**：同一 `P4 @ 6001 MHz` 状态下运行纯文本 `1k/1k`，`load_vision=False`（`TPOT = 21.15 ms`）与 `load_vision=True`（`TPOT = 21.22 ms`）几乎完全一致，仍达到当前活跃 DRAM 峰值（`192.03 GB/s`）的 **94.1%**。
+> 1. `*` `video_8f` 说明：当前环境中 `SGLang 0.5.23`（`qwen_vl.py`）对内存 `np.ndarray` 视频返回 `video_metadata=[None]`，会被 `Transformers 5.19.0` 的 `StrictDataclassFieldValidationError` 拒绝，故 `video_8f` 仅对比 `wGInfer` 与 `Transformers`（未改写第三方库或改用 `.mp4` 路径以保持三方输入口径一致）。
+> 2. **多模态对比结论**：`wGInfer` 在全部三个可比图像场景的 **Output 吞吐（`+1.12%`–`+9.09%`）、E2E、TPOT（`-8.53%`–`-8.71%`）与 P99 ITL（`-11.35%`–`-12.13%`）上领先 `SGLang 0.5.23`**，显存占用仅 `4448–4602 MiB`（`SGLang` 为 `6207–6299 MiB`）；高分辨率 `img_1024x768`（`3072` ViT patches）的首字延迟 `TTFT` 上 `SGLang` 更快（`142.03 ms` vs `303.00 ms`）。
+> 3. **SM89 Tensor Core ViT FlashAttention 收益**：引入 4-warp `16×64` Tensor Core `vision_varlen_attention_tc64_kernel` 后，高分辨率 `img_1024x768` ViT 耗时在早先 `P4 @ 6001 MHz` 状态下即由标量版 `2368.45 ms` 降至 `357.46 ms`（`6.63x`）；而在本节 `P0 @ 8001 MHz` 下进一步达到 `180.56 ms`。
+> 4. **纯文本零回退验证**：同一 `P4 @ 6001 MHz` 状态下运行纯文本 `1k/1k`，`load_vision=False`（`TPOT = 21.15 ms`）与 `load_vision=True`（`TPOT = 21.22 ms`）几乎一致，维持当时活跃 DRAM 峰值（`192.03 GB/s`）的 **94.1%**。
 
-多模态基准复现命令：
+多模态基准复现命令（建议不同引擎间间隔冷却 `60 s`）：
 
 ```bash
-PYTHONPATH=python python test/benchmark_multimodal.py --device nvidia --model ~/models/Qwen3.5-2B --osl 128 --warmup 1 --repeat 3 --ignore-eos
+PYTHONPATH=python python test/benchmark_multimodal.py --backend-only wginfer --device nvidia --model ~/models/Qwen3.5-2B --osl 128 --warmup 1 --repeat 3 --ignore-eos --include-preprocess
+# 若 FlashInfer JIT 编译需查找 libcuda stub，可追加 LIBRARY_PATH=$CONDA_PREFIX/lib/stubs
+PYTHONPATH=python python test/benchmark_multimodal.py --backend-only sglang --device nvidia --model ~/models/Qwen3.5-2B --cases img_448x336 img_1024x768 multi_img_2 --osl 128 --warmup 1 --repeat 3 --ignore-eos --include-preprocess
+PYTHONPATH=python python test/benchmark_multimodal.py --backend-only hf --device nvidia --model ~/models/Qwen3.5-2B --osl 128 --warmup 1 --repeat 3 --ignore-eos --include-preprocess
 ```
 
 ### 2. 精度验证（任务级）
