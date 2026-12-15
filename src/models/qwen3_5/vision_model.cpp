@@ -22,7 +22,7 @@ namespace wginfer::models::qwen3_5 {
 
 namespace {
 
-constexpr int32_t kVisionTileBQ = 8;
+constexpr int32_t kVisionTileBQ = 16;
 #ifdef ENABLE_NVIDIA_API
 static_assert(kVisionTileBQ == nvidia::kVisionAttnBQ);
 #endif

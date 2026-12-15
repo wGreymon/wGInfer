@@ -1,6 +1,7 @@
 #include "vision_ops_nvidia.cuh"
 
 #include "../../../utils.hpp"
+#include "../../../utils/cuda_mma.cuh"
 #include "../../../utils/cuda_reduce.cuh"
 #include "../../../utils/gpu_utils.hpp"
 
@@ -175,7 +176,7 @@ __global__ void vision_varlen_attention_kernel(
         const int tile_len = min(BK, seg_end - kv_base);
         const size_t tile_elems = static_cast<size_t>(tile_len) * head_dim;
 
-        for (size_t idx = static_cast<size_t>(tid); idx < tile_elems; idx += 256) {
+        for (size_t idx = static_cast<size_t>(tid); idx < tile_elems; idx += BQ * 32) {
             const size_t kv_row = static_cast<size_t>(kv_base) + (idx / head_dim);
             const size_t d = idx % head_dim;
             const size_t global_off = (kv_row * num_heads + h) * head_dim + d;
@@ -250,6 +251,218 @@ __global__ void vision_varlen_attention_kernel(
             }
         }
     }
+}
+
+template <typename T>
+__global__ void vision_varlen_attention_tc64_kernel(
+    T *__restrict__ out,
+    const T *__restrict__ q,
+    const T *__restrict__ k,
+    const T *__restrict__ v,
+    const int32_t *__restrict__ tile_seg_start,
+    const int32_t *__restrict__ tile_seg_end,
+    const int32_t *__restrict__ tile_q_start,
+    size_t num_q_tiles,
+    size_t num_heads,
+    float scale) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int WIDTH = 64;
+    constexpr int BQ = wginfer::models::qwen3_5::nvidia::kVisionAttnBQ;
+    constexpr int BK = 64;
+    constexpr int kThreads = 128;
+    constexpr int stride = WIDTH + 8;
+    constexpr int warp_cols = WIDTH / 4;
+    constexpr int ntiles = warp_cols / 8;
+    constexpr int elements = sizeof(uint4) / sizeof(T);
+    constexpr int vectors_per_row = WIDTH / elements;
+    constexpr float kLog2E = 1.4426950408889634f;
+    static_assert(BQ == 16 && elements == 8 && vectors_per_row == 8 && ntiles == 2);
+
+    const size_t tile_idx = static_cast<size_t>(blockIdx.x);
+    const size_t h = static_cast<size_t>(blockIdx.y);
+    if (tile_idx >= num_q_tiles || h >= num_heads) {
+        return;
+    }
+
+    const int32_t seg_start = tile_seg_start[tile_idx];
+    const int32_t seg_end = tile_seg_end[tile_idx];
+    const int32_t q_start = tile_q_start[tile_idx];
+    const int q_count = min(BQ, seg_end - q_start);
+    if (q_count <= 0 || seg_end <= seg_start) {
+        return;
+    }
+
+    __shared__ __align__(16) T query[BQ * stride];
+    __shared__ __align__(16) T kv[BK * stride];
+    __shared__ __align__(16) T weights[BQ * BK];
+    __shared__ __align__(16) float scores_smem[BQ * BK];
+    __shared__ float tile_rescale[BQ];
+    __shared__ float row_sum_smem[BQ];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+    const int pair_col = (lane & 3) * 2;
+    const int row_sm = tid >> 3;
+    const int lane8 = tid & 7;
+    const float exp2_scale = scale * kLog2E;
+
+    // Stage 16x64 Q tile (exactly 1 uint4 per thread across 128 threads).
+    {
+        const int q_row = tid / vectors_per_row;
+        const int q_col = (tid % vectors_per_row) * elements;
+        uint4 val{};
+        if (q_row < q_count) {
+            const T *q_ptr = q + (static_cast<size_t>(q_start + q_row) * num_heads + h) * WIDTH + q_col;
+            val = *reinterpret_cast<const uint4 *>(q_ptr);
+        }
+        *reinterpret_cast<uint4 *>(query + q_row * stride + q_col) = val;
+    }
+    __syncthreads();
+
+    float out_acc[ntiles][4] = {};
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+
+    for (int32_t kv_base = seg_start; kv_base < seg_end; kv_base += BK) {
+        const int count = min(BK, seg_end - kv_base);
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int vec_idx = tid + s * kThreads;
+            const int kv_row = vec_idx / vectors_per_row;
+            const int kv_col = (vec_idx % vectors_per_row) * elements;
+            T *dst = kv + kv_row * stride + kv_col;
+            if (kv_row < count) {
+                wginfer::cuda::cp_async_16(
+                    dst, k + (static_cast<size_t>(kv_base + kv_row) * num_heads + h) * WIDTH + kv_col);
+            } else {
+                *reinterpret_cast<uint4 *>(dst) = uint4{};
+            }
+        }
+        wginfer::cuda::cp_async_commit();
+        wginfer::cuda::cp_async_wait<0>();
+        __syncthreads();
+
+        float dot[ntiles][4] = {};
+#pragma unroll
+        for (int depth = 0; depth < WIDTH; depth += 16) {
+            const uint4 a = wginfer::cuda::load_a_fragment(
+                query + (lane % 16) * stride + depth + (lane / 16) * 8);
+#pragma unroll
+            for (int nt = 0; nt < ntiles; ++nt) {
+                const uint2 b = wginfer::cuda::load_b_fragment<false>(
+                    kv + (warp * 16 + nt * 8 + (lane % 8)) * stride + depth + ((lane / 8) % 2) * 8);
+                wginfer::cuda::mma_tile<T>(dot[nt], a, b);
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < ntiles; ++nt) {
+            const int col = warp * 16 + nt * 8 + pair_col;
+            scores_smem[r0 * BK + col] = dot[nt][0];
+            scores_smem[r0 * BK + col + 1] = dot[nt][1];
+            scores_smem[r1 * BK + col] = dot[nt][2];
+            scores_smem[r1 * BK + col + 1] = dot[nt][3];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int vec_idx = tid + s * kThreads;
+            const int kv_row = vec_idx / vectors_per_row;
+            const int kv_col = (vec_idx % vectors_per_row) * elements;
+            T *dst = kv + kv_row * stride + kv_col;
+            if (kv_row < count) {
+                wginfer::cuda::cp_async_16(
+                    dst, v + (static_cast<size_t>(kv_base + kv_row) * num_heads + h) * WIDTH + kv_col);
+            } else {
+                *reinterpret_cast<uint4 *>(dst) = uint4{};
+            }
+        }
+        wginfer::cuda::cp_async_commit();
+
+        float s[8];
+        float tile_max = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = i * 8 + lane8;
+            s[i] = (col < count) ? (scores_smem[row_sm * BK + col] * exp2_scale) : -INFINITY;
+            tile_max = fmaxf(tile_max, s[i]);
+        }
+        for (int delta = 4; delta > 0; delta >>= 1) {
+            tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, delta, 8));
+        }
+        const float new_max = fmaxf(running_max, tile_max);
+        const float alpha = (running_sum > 0.0f && isfinite(new_max)) ? exp2f(running_max - new_max) : 0.0f;
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = i * 8 + lane8;
+            const float w = (col < count && isfinite(new_max)) ? exp2f(s[i] - new_max) : 0.0f;
+            weights[row_sm * BK + col] = from_float<T>(w);
+            sum += w;
+        }
+        for (int delta = 4; delta > 0; delta >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, delta, 8);
+        }
+        running_max = new_max;
+        running_sum = running_sum * alpha + sum;
+        if (lane8 == 0) {
+            tile_rescale[row_sm] = alpha;
+            row_sum_smem[row_sm] = running_sum;
+        }
+
+        wginfer::cuda::cp_async_wait<0>();
+        __syncthreads();
+
+        if (kv_base > seg_start) {
+            const float a0 = tile_rescale[r0];
+            const float a1 = tile_rescale[r1];
+#pragma unroll
+            for (int t = 0; t < ntiles; ++t) {
+                out_acc[t][0] *= a0;
+                out_acc[t][1] *= a0;
+                out_acc[t][2] *= a1;
+                out_acc[t][3] *= a1;
+            }
+        }
+#pragma unroll
+        for (int key = 0; key < BK; key += 16) {
+            const uint4 p = wginfer::cuda::load_a_fragment(
+                weights + (lane % 16) * BK + key + (lane / 16) * 8);
+#pragma unroll
+            for (int t = 0; t < ntiles; ++t) {
+                const uint2 b = wginfer::cuda::load_b_fragment<true>(
+                    kv + (key + (lane % 16)) * stride + warp * warp_cols + t * 8);
+                wginfer::cuda::mma_tile<T>(out_acc[t], p, b);
+            }
+        }
+        if (kv_base + BK < seg_end) {
+            __syncthreads();
+        }
+    }
+
+    const float inv_l0 = (row_sum_smem[r0] > 0.0f) ? (1.0f / row_sum_smem[r0]) : 0.0f;
+    const float inv_l1 = (row_sum_smem[r1] > 0.0f) ? (1.0f / row_sum_smem[r1]) : 0.0f;
+    if (r0 < q_count) {
+        T *out0 = out + (static_cast<size_t>(q_start + r0) * num_heads + h) * WIDTH + warp * warp_cols + pair_col;
+#pragma unroll
+        for (int t = 0; t < ntiles; ++t) {
+            out0[t * 8] = from_float<T>(out_acc[t][0] * inv_l0);
+            out0[t * 8 + 1] = from_float<T>(out_acc[t][1] * inv_l0);
+        }
+    }
+    if (r1 < q_count) {
+        T *out1 = out + (static_cast<size_t>(q_start + r1) * num_heads + h) * WIDTH + warp * warp_cols + pair_col;
+#pragma unroll
+        for (int t = 0; t < ntiles; ++t) {
+            out1[t * 8] = from_float<T>(out_acc[t][2] * inv_l1);
+            out1[t * 8 + 1] = from_float<T>(out_acc[t][3] * inv_l1);
+        }
+    }
+#endif
 }
 
 template <typename T, bool APPROX_TANH>
@@ -455,9 +668,34 @@ void vision_varlen_attention(
     if (num_q_tiles == 0 || num_heads == 0 || head_dim == 0) {
         return;
     }
-    constexpr int kBlock = 256;
+    constexpr int kBlock = kVisionAttnBQ * 32;
     const dim3 grid(static_cast<unsigned int>(num_q_tiles), static_cast<unsigned int>(num_heads));
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    const uintptr_t align_mask = reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(q)
+                               | reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v);
+    if (head_dim == 64 && (align_mask & 0xFULL) == 0 &&
+        (dtype == WGINFER_DTYPE_F16 || dtype == WGINFER_DTYPE_BF16)) {
+        if (dtype == WGINFER_DTYPE_F16 &&
+            wginfer::cuda::has_sm80_tensor_cores(
+                reinterpret_cast<const void *>(vision_varlen_attention_tc64_kernel<half>))) {
+            vision_varlen_attention_tc64_kernel<half><<<grid, 128, 0, cuda_stream>>>(
+                reinterpret_cast<half *>(out), reinterpret_cast<const half *>(q),
+                reinterpret_cast<const half *>(k), reinterpret_cast<const half *>(v),
+                tile_seg_start, tile_seg_end, tile_q_start, num_q_tiles, num_heads, scale);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (dtype == WGINFER_DTYPE_BF16 &&
+            wginfer::cuda::has_sm80_tensor_cores(
+                reinterpret_cast<const void *>(vision_varlen_attention_tc64_kernel<__nv_bfloat16>))) {
+            vision_varlen_attention_tc64_kernel<__nv_bfloat16><<<grid, 128, 0, cuda_stream>>>(
+                reinterpret_cast<__nv_bfloat16 *>(out), reinterpret_cast<const __nv_bfloat16 *>(q),
+                reinterpret_cast<const __nv_bfloat16 *>(k), reinterpret_cast<const __nv_bfloat16 *>(v),
+                tile_seg_start, tile_seg_end, tile_q_start, num_q_tiles, num_heads, scale);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     const size_t elem_size = wginfer::utils::dsize(dtype);
     const size_t smem_bytes =
         static_cast<size_t>(kVisionAttnBQ * kVisionAttnBK) * sizeof(float) +

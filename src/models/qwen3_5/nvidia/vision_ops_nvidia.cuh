@@ -7,7 +7,7 @@
 
 namespace wginfer::models::qwen3_5::nvidia {
 
-inline constexpr int kVisionAttnBQ = 8;
+inline constexpr int kVisionAttnBQ = 16;
 inline constexpr int kVisionAttnBK = 32;
 
 void vision_add_pos_embed(
