@@ -230,7 +230,15 @@ class TestChatServer(unittest.TestCase):
 
         return FakeTokenizer()
 
-    def _build_client(self, token_sequence, *, multimodal: bool = False, recorded: list | None = None):
+    def _build_client(
+        self,
+        token_sequence,
+        *,
+        multimodal: bool = False,
+        recorded: list | None = None,
+        max_image_pixels: int = 0,
+        sampling_calls: list | None = None,
+    ):
         chat_server = self.chat_server
 
         class FakeModel:
@@ -238,6 +246,8 @@ class TestChatServer(unittest.TestCase):
                 self.meta = SimpleNamespace(end_token=99)
 
             def generate_stream(self, inputs, max_new_tokens=128, top_k=1, top_p=1.0, temperature=1.0):
+                if sampling_calls is not None:
+                    sampling_calls.append((top_k, top_p, temperature))
                 for tok in token_sequence[:max_new_tokens]:
                     yield tok
                     if tok == self.meta.end_token:
@@ -255,6 +265,7 @@ class TestChatServer(unittest.TestCase):
         engine.tokenizer = self._make_fake_tokenizer()
         engine._infer_lock = threading.Lock()
         engine.processor = None
+        engine.max_image_pixels = max_image_pixels
 
         if multimodal:
             class FakeProcessor:
@@ -311,6 +322,8 @@ class TestChatServer(unittest.TestCase):
                     top_p=1.0,
                     temperature=1.0,
                 ):
+                    if sampling_calls is not None:
+                        sampling_calls.append((top_k, top_p, temperature))
                     for tok in token_sequence[:max_new_tokens]:
                         yield tok
                         if tok == self.meta.end_token:
@@ -506,6 +519,42 @@ class TestChatServer(unittest.TestCase):
         self.assertEqual(vresp.status_code, 200, msg=vresp.text)
         self.assertEqual(recorded[-1], [("video", (2, 16, 16, 3), "uint8")])
         self.assertEqual(vresp.json()["choices"][0]["message"]["content"], "你好")
+
+    def test_greedy_temperature_zero_and_max_image_pixels(self):
+        recorded = []
+        sampling_calls = []
+        client = self._build_client(
+            [12, 99],
+            multimodal=True,
+            recorded=recorded,
+            max_image_pixels=256,
+            sampling_calls=sampling_calls,
+        )
+        uri = self._png_data_uri(32, 32)
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": uri}},
+                            {"type": "text", "text": "describe"},
+                        ],
+                    }
+                ],
+                "temperature": 0.0,
+                "top_k": 5,
+                "top_p": 0.9,
+                "max_tokens": 4,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, msg=resp.text)
+        self.assertEqual(sampling_calls, [(1, 1.0, 1.0)])
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][0][0], "image")
+        w, h = recorded[0][0][1]
+        self.assertLessEqual(w * h, 256)
 
 
 def _pt_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:

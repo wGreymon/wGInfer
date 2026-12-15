@@ -131,9 +131,19 @@ def _load_media_bytes(url_str: str) -> bytes:
     return local_path.read_bytes()
 
 
-def _load_pil_image(source: Any) -> Image.Image:
+def _cap_image_pixels(img: Image.Image, max_pixels: int) -> Image.Image:
+    if max_pixels <= 0 or img.width * img.height <= max_pixels:
+        return img
+    scale = (max_pixels / float(img.width * img.height)) ** 0.5
+    new_w = max(1, int(img.width * scale))
+    new_h = max(1, int(img.height * scale))
+    resample = getattr(Image, "Resampling", Image).BILINEAR
+    return img.resize((new_w, new_h), resample=resample)
+
+
+def _load_pil_image(source: Any, max_image_pixels: int = 0) -> Image.Image:
     if isinstance(source, Image.Image):
-        return source.convert("RGB")
+        return _cap_image_pixels(source.convert("RGB"), max_image_pixels)
     if isinstance(source, dict) and "url" in source:
         source = source["url"]
     if not isinstance(source, str):
@@ -141,7 +151,7 @@ def _load_pil_image(source: Any) -> Image.Image:
     raw_bytes = _load_media_bytes(source)
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
-            return img.convert("RGB")
+            return _cap_image_pixels(img.convert("RGB"), max_image_pixels)
     except Exception as exc:
         raise ValueError(f"Failed to decode image payload: {exc}") from exc
 
@@ -182,7 +192,10 @@ def _load_video_frames(source: Any) -> np.ndarray:
     raise ValueError(f"Unsupported video source type: {type(source).__name__}")
 
 
-def normalize_multimodal_messages(raw_messages: Sequence[ChatMessage]) -> List[Dict[str, Any]]:
+def normalize_multimodal_messages(
+    raw_messages: Sequence[ChatMessage],
+    max_image_pixels: int = 0,
+) -> List[Dict[str, Any]]:
     normalized: List[Dict[str, Any]] = []
     for msg in raw_messages:
         content = msg.content
@@ -204,7 +217,7 @@ def normalize_multimodal_messages(raw_messages: Sequence[ChatMessage]) -> List[D
                     src = item.get("image_url") if part_type == "image_url" else item.get("image")
                     if src is None:
                         raise ValueError(f"Missing `{part_type}` field in image content part")
-                    parts.append({"type": "image", "image": _load_pil_image(src)})
+                    parts.append({"type": "image", "image": _load_pil_image(src, max_image_pixels=max_image_pixels)})
                 elif part_type in ("video", "video_url"):
                     src = item.get("video_url") if part_type == "video_url" else item.get("video")
                     if src is None:
@@ -221,10 +234,11 @@ def normalize_multimodal_messages(raw_messages: Sequence[ChatMessage]) -> List[D
 
 
 class ChatEngine:
-    def __init__(self, model_path: str, device: str, model_type: str):
+    def __init__(self, model_path: str, device: str, model_type: str, max_image_pixels: int = 1003520):
         self.model_path = model_path
         self.device_name = device
         self.model_type = model_type
+        self.max_image_pixels = max(0, int(max_image_pixels))
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         self.model = wginfer.models.create_model(model_type, model_path, wginfer_device(device))
         if hasattr(self.model, "load_weights"):
@@ -232,6 +246,10 @@ class ChatEngine:
         self.processor = None
         if hasattr(self.model, "generate_multimodal") and not getattr(self.model, "text_only", True):
             self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+            if self.max_image_pixels > 0 and isinstance(
+                getattr(getattr(self.processor, "image_processor", None), "size", None), dict
+            ):
+                self.processor.image_processor.size["longest_edge"] = self.max_image_pixels
         self._infer_lock = threading.Lock()
 
     def supports_multimodal(self) -> bool:
@@ -506,7 +524,10 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
                     detail="Loaded model does not support multimodal inputs.",
                 )
             try:
-                messages: List[Dict[str, Any]] = normalize_multimodal_messages(payload.messages)
+                messages: List[Dict[str, Any]] = normalize_multimodal_messages(
+                    payload.messages,
+                    max_image_pixels=getattr(engine, "max_image_pixels", 0),
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         else:
@@ -515,6 +536,11 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
             payload.max_new_tokens if payload.max_new_tokens is not None else 128
         )
         model_name = payload.model if payload.model is not None else served_model_name
+        top_k, top_p, temperature = (
+            (1, 1.0, 1.0)
+            if payload.temperature == 0.0
+            else (payload.top_k, payload.top_p, payload.temperature)
+        )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -524,9 +550,9 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
                 result = engine.generate(
                     messages=messages,
                     max_new_tokens=max_new_tokens,
-                    top_k=payload.top_k,
-                    top_p=payload.top_p,
-                    temperature=payload.temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
                     is_multimodal=is_mm,
                     chat_template_kwargs=payload.chat_template_kwargs,
                 )
@@ -566,9 +592,9 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
             for item in engine.stream_generate(
                 messages=messages,
                 max_new_tokens=max_new_tokens,
-                top_k=payload.top_k,
-                top_p=payload.top_p,
-                temperature=payload.temperature,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
                 is_multimodal=is_mm,
                 chat_template_kwargs=payload.chat_template_kwargs,
             ):
@@ -632,13 +658,19 @@ def parse_args():
     parser.add_argument("--host", default="127.0.0.1", type=str)
     parser.add_argument("--port", default=8000, type=int)
     parser.add_argument("--served-model-name", default=None, type=str)
+    parser.add_argument("--max-image-pixels", default=1003520, type=int, help="Cap input image pixel count (0 disables cap)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     served_model_name = args.served_model_name or f"wginfer-{args.model_type}"
-    engine = ChatEngine(model_path=args.model, device=args.device, model_type=args.model_type)
+    engine = ChatEngine(
+        model_path=args.model,
+        device=args.device,
+        model_type=args.model_type,
+        max_image_pixels=args.max_image_pixels,
+    )
     app = create_app(engine, served_model_name=served_model_name)
 
     try:
