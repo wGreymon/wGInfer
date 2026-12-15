@@ -136,9 +136,10 @@ def _visual_token_count(inputs: dict[str, Any], merge_size: int = 2) -> int:
 
 
 class _TokenTimingStreamer:
-    def __init__(self):
+    def __init__(self, on_token=None):
         self.expect_prompt = True
         self.token_times: list[float] = []
+        self.on_token = on_token
 
     def put(self, token_ids):
         if self.expect_prompt:
@@ -146,26 +147,104 @@ class _TokenTimingStreamer:
             return
         now = time.perf_counter()
         self.token_times.extend([now] * token_ids.numel())
+        if self.on_token is not None:
+            self.on_token(len(self.token_times))
 
     def end(self):
         pass
 
 
-def _summarize_trials(trials: list[dict[str, float]], prompt_tokens: int, visual_tokens: int) -> dict[str, float]:
+def _query_gpu_state(device_name: str) -> dict[str, str] | None:
+    if device_name != "nvidia":
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=pstate,clocks.mem,temperature.gpu,power.draw,memory.used",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except Exception:
+        return None
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    parts = [part.strip() for part in lines[0].split(",")]
+    if len(parts) < 5:
+        return None
+    return {
+        "pstate": parts[0],
+        "mem_clock": parts[1],
+        "temp_c": parts[2],
+        "power_w": parts[3],
+        "mem_used": parts[4],
+    }
+
+
+def _record_trial(
+    token_times: list[float],
+    gen_tokens: int,
+    t0: float,
+    t_end: float,
+    args,
+    **extras: float,
+) -> dict[str, Any]:
+    if args.ignore_eos and gen_tokens != args.osl:
+        raise RuntimeError(f"Generated {gen_tokens} tokens, expected {args.osl}")
+    if not token_times:
+        raise RuntimeError("No output token timestamps recorded")
+    ttft_s = token_times[0] - t0
+    e2e_s = t_end - t0
+    tpot_ms = ((e2e_s - ttft_s) / (len(token_times) - 1)) * 1000.0 if len(token_times) > 1 else 0.0
+    trial: dict[str, Any] = {
+        "gen_tokens": float(gen_tokens),
+        "ttft_ms": ttft_s * 1000.0,
+        "tpot_ms": tpot_ms,
+        "e2e_ms": e2e_s * 1000.0,
+        "itls_s": [t1 - t0_i for t0_i, t1 in zip(token_times, token_times[1:])],
+    }
+    trial.update(extras)
+    return trial
+
+
+def _summarize_trials(
+    trials: list[dict[str, Any]],
+    prompt_tokens: int,
+    visual_tokens: int,
+) -> dict[str, float]:
+    all_itls = [dt for t in trials for dt in t.get("itls_s", ())]
     out: dict[str, float] = {
         "prompt_tokens": float(prompt_tokens),
         "visual_tokens": float(visual_tokens),
         "gen_tokens": statistics.mean(t["gen_tokens"] for t in trials),
         "ttft_ms": statistics.mean(t["ttft_ms"] for t in trials),
         "tpot_ms": statistics.mean(t["tpot_ms"] for t in trials),
+        "p99_itl_ms": float(np.percentile(all_itls, 99) * 1000.0) if all_itls else 0.0,
         "e2e_ms": statistics.mean(t["e2e_ms"] for t in trials),
     }
     out["decode_tok_s"] = 1000.0 / out["tpot_ms"] if out["tpot_ms"] > 0 else 0.0
     out["output_tok_s"] = out["gen_tokens"] / (out["e2e_ms"] / 1000.0) if out["e2e_ms"] > 0 else 0.0
-    for extra in ("vision_ms", "scatter_ms", "prefill_ms"):
+    for extra in ("prep_ms", "vision_ms", "scatter_ms", "prefill_ms"):
         if extra in trials[0]:
             out[extra] = statistics.mean(t[extra] for t in trials)
     return out
+
+
+def _warmup_sample_idx(args) -> int:
+    return args.warmup - 1 if args.warmup > 0 else 0
+
+
+def _sample_gpu_state_for_idx(args, idx: int, current_state: dict[str, str] | None) -> dict[str, str] | None:
+    if current_state is not None:
+        return current_state
+    if idx == _warmup_sample_idx(args):
+        return _query_gpu_state(args.device)
+    return None
 
 
 def run_wginfer_bench(args) -> dict[str, Any]:
@@ -175,18 +254,29 @@ def run_wginfer_bench(args) -> dict[str, Any]:
     model.load_weights()
 
     results = {}
+    gpu_states: dict[str, dict[str, str] | None] = {}
     for case_name in args.cases:
-        inputs = _prepare_inputs(processor, build_workload(case_name))
-        prompt_tokens = int(inputs["input_ids"].shape[1])
-        visual_tokens = _visual_token_count(inputs)
+        messages = build_workload(case_name)
+        ref_inputs = _prepare_inputs(processor, messages)
+        prompt_tokens = int(ref_inputs["input_ids"].shape[1])
+        visual_tokens = _visual_token_count(ref_inputs)
 
         trials = []
+        gpu_state = None
+        sample_idx = _warmup_sample_idx(args)
+        half_step = max(1, args.osl // 2)
         for idx in range(args.warmup + args.repeat):
             timings: dict[str, Any] = {}
             token_times: list[float] = []
             gen_ids: list[int] = []
             _sync(args.device)
             t0 = time.perf_counter()
+            if args.include_preprocess:
+                inputs = _prepare_inputs(processor, messages)
+                prep_ms = (time.perf_counter() - t0) * 1000.0
+            else:
+                inputs = ref_inputs
+                prep_ms = 0.0
             for tok in model.generate_multimodal_stream(
                 inputs["input_ids"],
                 pixel_values=inputs.get("pixel_values"),
@@ -203,27 +293,23 @@ def run_wginfer_bench(args) -> dict[str, Any]:
             ):
                 token_times.append(time.perf_counter())
                 gen_ids.append(int(tok))
+                if idx == sample_idx and gpu_state is None and len(token_times) == half_step:
+                    gpu_state = _query_gpu_state(args.device)
             _sync(args.device)
             t_end = time.perf_counter()
-            if args.ignore_eos and len(gen_ids) != args.osl:
-                raise RuntimeError(f"wginfer generated {len(gen_ids)} tokens, expected {args.osl}")
+            gpu_state = _sample_gpu_state_for_idx(args, idx, gpu_state)
             if idx >= args.warmup:
-                ttft_s = token_times[0] - t0
-                e2e_s = t_end - t0
-                tpot_ms = ((e2e_s - ttft_s) / (len(token_times) - 1)) * 1000.0 if len(token_times) > 1 else 0.0
-                trials.append(
-                    {
-                        "gen_tokens": float(len(gen_ids)),
-                        "vision_ms": float(timings.get("vision_ms", 0.0)),
-                        "scatter_ms": float(timings.get("scatter_ms", 0.0)),
-                        "prefill_ms": float(timings.get("prefill_ms", 0.0)),
-                        "ttft_ms": ttft_s * 1000.0,
-                        "tpot_ms": tpot_ms,
-                        "e2e_ms": e2e_s * 1000.0,
-                    }
-                )
+                extras = {
+                    "vision_ms": float(timings.get("vision_ms", 0.0)),
+                    "scatter_ms": float(timings.get("scatter_ms", 0.0)),
+                    "prefill_ms": float(timings.get("prefill_ms", 0.0)),
+                }
+                if args.include_preprocess:
+                    extras["prep_ms"] = prep_ms
+                trials.append(_record_trial(token_times, len(gen_ids), t0, t_end, args, **extras))
         results[case_name] = _summarize_trials(trials, prompt_tokens, visual_tokens)
-    return {"backend": "wginfer", "cases": results}
+        gpu_states[case_name] = gpu_state
+    return {"backend": "wginfer", "gpu_states": gpu_states, "cases": results}
 
 
 def run_hf_bench(args) -> dict[str, Any]:
@@ -243,19 +329,40 @@ def run_hf_bench(args) -> dict[str, Any]:
     pad_id = processor.tokenizer.eos_token_id
 
     results = {}
+    gpu_states: dict[str, dict[str, str] | None] = {}
     for case_name in args.cases:
-        inputs = _prepare_inputs(processor, build_workload(case_name))
-        prompt_tokens = int(inputs["input_ids"].shape[1])
-        visual_tokens = _visual_token_count(inputs)
-        model_inputs = {
-            k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()
+        messages = build_workload(case_name)
+        ref_inputs = _prepare_inputs(processor, messages)
+        prompt_tokens = int(ref_inputs["input_ids"].shape[1])
+        visual_tokens = _visual_token_count(ref_inputs)
+        ref_model_inputs = {
+            k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in ref_inputs.items()
         }
 
         trials = []
+        gpu_state = None
+        sample_idx = _warmup_sample_idx(args)
+        half_step = max(1, args.osl // 2)
+
+        def _maybe_sample_hf(n_tokens: int) -> None:
+            nonlocal gpu_state
+            if gpu_state is None and n_tokens >= half_step:
+                gpu_state = _query_gpu_state(args.device)
+
         for idx in range(args.warmup + args.repeat):
-            streamer = _TokenTimingStreamer()
+            streamer = _TokenTimingStreamer(on_token=_maybe_sample_hf if idx == sample_idx else None)
             _sync(args.device)
             t0 = time.perf_counter()
+            if args.include_preprocess:
+                cur_inputs = _prepare_inputs(processor, messages)
+                model_inputs = {
+                    k: v.to(dev) if isinstance(v, torch.Tensor) else v for k, v in cur_inputs.items()
+                }
+                _sync(args.device)
+                prep_ms = (time.perf_counter() - t0) * 1000.0
+            else:
+                model_inputs = ref_model_inputs
+                prep_ms = 0.0
             with torch.no_grad():
                 outputs = model.generate(
                     **model_inputs,
@@ -267,23 +374,105 @@ def run_hf_bench(args) -> dict[str, Any]:
                 )
             _sync(args.device)
             t_end = time.perf_counter()
+            gpu_state = _sample_gpu_state_for_idx(args, idx, gpu_state)
             gen_len = int(outputs.shape[-1]) - prompt_tokens
-            if args.ignore_eos and gen_len != args.osl:
-                raise RuntimeError(f"hf generated {gen_len} tokens, expected {args.osl}")
             if idx >= args.warmup:
-                ttft_s = streamer.token_times[0] - t0
-                e2e_s = t_end - t0
-                tpot_ms = ((e2e_s - ttft_s) / (gen_len - 1)) * 1000.0 if gen_len > 1 else 0.0
-                trials.append(
-                    {
-                        "gen_tokens": float(gen_len),
-                        "ttft_ms": ttft_s * 1000.0,
-                        "tpot_ms": tpot_ms,
-                        "e2e_ms": e2e_s * 1000.0,
-                    }
-                )
+                extras = {"prep_ms": prep_ms} if args.include_preprocess else {}
+                trials.append(_record_trial(streamer.token_times, gen_len, t0, t_end, args, **extras))
         results[case_name] = _summarize_trials(trials, prompt_tokens, visual_tokens)
-    return {"backend": "hf", "cases": results}
+        gpu_states[case_name] = gpu_state
+    return {"backend": "hf", "gpu_states": gpu_states, "cases": results}
+
+
+def run_sglang_bench(args) -> dict[str, Any]:
+    import sglang
+
+    model_path = os.path.expanduser(args.model)
+    processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+    engine = sglang.Engine(
+        model_path=model_path,
+        dtype="bfloat16",
+        attention_backend="flashinfer",
+        sampling_backend="flashinfer",
+        mem_fraction_static=args.sglang_mem_fraction,
+        max_running_requests=1,
+        context_length=8192,
+        cuda_graph_max_bs_decode=1,
+        disable_radix_cache=True,
+        stream_interval=1,
+        trust_remote_code=True,
+    )
+
+    results = {}
+    gpu_states: dict[str, dict[str, str] | None] = {}
+    try:
+        for case_name in args.cases:
+            messages = build_workload(case_name)
+            ref_inputs = _prepare_inputs(processor, messages)
+            expected_prompt_tokens = int(ref_inputs["input_ids"].shape[1])
+            expected_visual_tokens = _visual_token_count(ref_inputs)
+            prompt_text = processor.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            content = messages[0]["content"]
+            images = [part["image"] for part in content if part.get("type") == "image"]
+            videos = [part["video"] for part in content if part.get("type") == "video"]
+            image_data = images[0] if len(images) == 1 else (images if images else None)
+            video_data = videos[0] if len(videos) == 1 else (videos if videos else None)
+
+            trials = []
+            gpu_state = None
+            sample_idx = _warmup_sample_idx(args)
+            half_step = max(1, args.osl // 2)
+            observed_prompt_tokens = expected_prompt_tokens
+            for idx in range(args.warmup + args.repeat):
+                token_times: list[float] = []
+                prev_comp = 0
+                prev_t = time.perf_counter()
+                last_meta: dict[str, Any] = {}
+                _sync(args.device)
+                t0 = time.perf_counter()
+                prev_t = t0
+                for chunk in engine.generate(
+                    prompt=prompt_text,
+                    image_data=image_data,
+                    video_data=video_data,
+                    sampling_params={
+                        "max_new_tokens": args.osl,
+                        "temperature": 0.0,
+                        "ignore_eos": args.ignore_eos,
+                    },
+                    stream=True,
+                ):
+                    now = time.perf_counter()
+                    meta = chunk.get("meta_info") or {}
+                    last_meta = meta
+                    comp = int(meta.get("completion_tokens", prev_comp))
+                    if comp > prev_comp:
+                        delta = comp - prev_comp
+                        step_dt = (now - prev_t) / delta
+                        for step in range(delta):
+                            token_times.append(prev_t + step_dt * (step + 1))
+                        prev_comp = comp
+                        if idx == sample_idx and gpu_state is None and prev_comp >= half_step:
+                            gpu_state = _query_gpu_state(args.device)
+                    prev_t = now
+                t_end = time.perf_counter()
+                gpu_state = _sample_gpu_state_for_idx(args, idx, gpu_state)
+                observed_prompt_tokens = int(last_meta.get("prompt_tokens", expected_prompt_tokens))
+                if idx >= args.warmup:
+                    trials.append(_record_trial(token_times, prev_comp, t0, t_end, args))
+            summary = _summarize_trials(trials, observed_prompt_tokens, expected_visual_tokens)
+            summary["expected_prompt_tokens"] = float(expected_prompt_tokens)
+            summary["sglang_prompt_tokens"] = float(observed_prompt_tokens)
+            results[case_name] = summary
+            gpu_states[case_name] = gpu_state
+    finally:
+        engine.shutdown()
+    return {"backend": "sglang", "gpu_states": gpu_states, "cases": results}
 
 
 def run_backend_subprocess(args, backend: str) -> dict[str, Any]:
@@ -307,6 +496,10 @@ def run_backend_subprocess(args, backend: str) -> dict[str, Any]:
     ]
     if not args.ignore_eos:
         cmd.append("--allow-eos")
+    if args.include_preprocess:
+        cmd.append("--include-preprocess")
+    if backend == "sglang":
+        cmd.extend(["--sglang-mem-fraction", str(args.sglang_mem_fraction)])
     completed = subprocess.run(cmd, text=True, capture_output=True)
     if completed.returncode != 0:
         raise RuntimeError(
@@ -351,7 +544,7 @@ def print_report(args, wg_res: dict[str, Any], hf_res: dict[str, Any] | None) ->
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Benchmark Qwen3.5 multimodal performance (wGInfer vs HF Transformers)")
+    parser = argparse.ArgumentParser(description="Benchmark Qwen3.5 multimodal performance (wGInfer vs HF Transformers vs SGLang)")
     parser.add_argument("--model", default="/home/wgreymon/models/Qwen3.5-2B", type=str)
     parser.add_argument("--device", default="nvidia", choices=["cpu", "nvidia", "metax"], type=str)
     parser.add_argument("--cases", nargs="+", choices=list(ALL_CASES), default=list(ALL_CASES))
@@ -360,32 +553,42 @@ def parse_args():
     parser.add_argument("--repeat", default=3, type=int)
     parser.add_argument("--ignore-eos", dest="ignore_eos", action="store_true", default=True)
     parser.add_argument("--allow-eos", dest="ignore_eos", action="store_false")
+    parser.add_argument("--include-preprocess", action="store_true", default=False)
+    parser.add_argument("--sglang-mem-fraction", default=0.72, type=float)
     parser.add_argument("--skip-hf", action="store_true", default=False)
-    parser.add_argument("--backend-only", choices=["wginfer", "hf"], default=None)
+    parser.add_argument("--backend-only", choices=["wginfer", "hf", "sglang"], default=None)
     parser.add_argument("--output", default=None, type=str)
     return parser.parse_args()
+
+
+def _write_output(args, payload: dict[str, Any]) -> None:
+    if args.output is None:
+        return
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
 def main():
     if hasattr(sys.stdout, "buffer"):
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
     args = parse_args()
-    if args.backend_only == "wginfer":
-        print(RESULT_JSON_PREFIX + json.dumps(run_wginfer_bench(args), ensure_ascii=False))
-        return
-    if args.backend_only == "hf":
-        print(RESULT_JSON_PREFIX + json.dumps(run_hf_bench(args), ensure_ascii=False))
+    if args.backend_only is not None:
+        runners = {
+            "wginfer": run_wginfer_bench,
+            "hf": run_hf_bench,
+            "sglang": run_sglang_bench,
+        }
+        payload = runners[args.backend_only](args)
+        _write_output(args, payload)
+        print(RESULT_JSON_PREFIX + json.dumps(payload, ensure_ascii=False))
         return
 
     hf_res = None if args.skip_hf else run_backend_subprocess(args, "hf")
     wg_res = run_backend_subprocess(args, "wginfer")
     print_report(args, wg_res, hf_res)
-
-    if args.output is not None:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({"args": vars(args), "wginfer": wg_res, "hf": hf_res}, f, ensure_ascii=False, indent=2)
+    _write_output(args, {"args": vars(args), "wginfer": wg_res, "hf": hf_res})
 
 
 if __name__ == "__main__":
