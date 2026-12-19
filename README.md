@@ -174,30 +174,44 @@ PYTHONPATH=python python test/benchmark_multimodal.py --backend-only sglang --de
 PYTHONPATH=python python test/benchmark_multimodal.py --backend-only hf --device nvidia --model ~/models/Qwen3.5-2B --osl 128 --warmup 1 --repeat 3 --ignore-eos --include-preprocess
 ```
 
-#### 1.3 多用户并发吞吐（Qwen2 Continuous Batching）
+#### 1.3 多用户并发吞吐（Qwen2 Continuous Batching vs SGLang 0.5.23）
 
-- **测试配置**：`DeepSeek-R1-Distill-Qwen-1.5B`（BF16）、`ISL=256, OSL=128`、Greedy（`top_k=1, top_p=1.0, temperature=1.0, ignore_eos=True`）、`kv_page_size=16, kv_pool_pages=2048`（`896.0 MiB` 共享 KV 池）、`max_batch_size=32, max_num_batched_tokens=1024, chunked_prefill_size=512`。
-- **硬件状态**：`NVIDIA GeForce RTX 4060 Laptop GPU` 实测运行于 **`P0 @ 8001 MHz`**（加载后显存 `4515/8188 MiB`、`47°C`，压测结束 `4617/8188 MiB`、`61°C`）。
+- **统一测试口径**：`DeepSeek-R1-Distill-Qwen-1.5B`（BF16）、`ISL=256, OSL=128`、相同 `seed=42` 随机 prompt、Greedy（`ignore_eos=True`）、`max_batch_size=32, max_num_batched_tokens=1024, chunked_prefill_size=512`，两引擎之间冷却 **`60 s`**。
+- **引擎配置与硬件状态**：
+  - `wGInfer`：`kv_page_size=16, kv_pool_pages=2048`（`896.0 MiB` 共享 KV 池）；实测 **`P0 @ 8001 MHz`**，加载显存 `4515/8188 MiB`（`41°C`），压测结束 `4617/8188 MiB`（`56°C`）。
+  - `SGLang 0.5.23`：`sglang.Engine`（`attention_backend=flashinfer`、`sampling_backend=flashinfer`、`disable_radix_cache=True`、`stream_interval=1`、`mem_fraction_static=0.72`、`max_running_requests=32`、`chunked_prefill_size=512`、`max_prefill_tokens=1024`、`context_length=8192`、`cuda_graph_max_bs_decode=32`）；实测 **`P0 @ 8001 MHz`**，加载显存 `6127/8188 MiB`（`48°C`），压测结束 `6151/8188 MiB`（`61°C`）。
 
-| Concurrency | Output (tok/s) | Speedup vs C=1 | Wall (ms) | Mean TTFT (ms) | P95 TTFT (ms) | Mean TPOT (ms) | P95 TPOT (ms) | Peak BS | Preemptions |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 72.00 | 1.00x | 1777.8 | 29.2 | 29.2 | 13.77 | 13.77 | 1 | 0 |
-| 2 | 137.20 | 1.91x | 1865.9 | 53.9 | 53.9 | 14.26 | 14.26 | 2 | 0 |
-| 4 | 264.58 | 3.67x | 1935.1 | 108.1 | 108.1 | 14.38 | 14.38 | 4 | 0 |
-| 8 | 477.24 | 6.63x | 2145.7 | 163.5 | 230.6 | 15.45 | 15.85 | 8 | 0 |
-| 16 | 845.82 | 11.75x | 2421.3 | 296.7 | 462.9 | 16.46 | 17.77 | 16 | 0 |
-| 32 | 1310.83 | 18.21x | 3124.7 | 540.7 | 930.1 | 19.81 | 22.75 | 32 | 0 |
+| Concurrency | Engine | Output (tok/s) | Speedup vs C=1 | Wall (ms) | Mean TTFT (ms) | P95 TTFT (ms) | Mean TPOT (ms) | P95 TPOT (ms) | wGInfer vs SGLang |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **1** | **wGInfer** | **71.81** | **1.00x** | 1782.5 | 29.1 | 29.1 | 13.80 | 13.80 | — |
+| 1 | SGLang 0.5.23 | 72.89 | 1.00x | 1756.0 | 33.5 | 33.5 | 13.56 | 13.56 | 0.99x (-1.5%), TPOT +0.24ms |
+| **2** | **wGInfer** | **137.77** | **1.92x** | 1858.2 | 53.7 | 53.7 | 14.21 | 14.21 | — |
+| 2 | SGLang 0.5.23 | 145.85 | 2.00x | 1755.3 | 56.0 | 56.2 | 13.38 | 13.38 | 0.94x (-5.5%), TPOT +0.83ms |
+| **4** | **wGInfer** | **265.36** | **3.70x** | 1929.5 | 108.7 | 108.8 | 14.33 | 14.33 | — |
+| 4 | SGLang 0.5.23 | 279.08 | 3.83x | 1834.6 | 85.5 | 112.6 | 13.77 | 14.07 | 0.95x (-4.9%), TPOT +0.57ms |
+| **8** | **wGInfer** | **470.01** | **6.55x** | 2178.7 | 179.5 | 262.6 | 15.59 | 16.11 | — |
+| 8 | SGLang 0.5.23 | 520.24 | 7.14x | 1968.3 | 141.2 | 215.3 | 14.38 | 15.00 | 0.90x (-9.7%), TPOT +1.20ms |
+| **16** | **wGInfer** | **846.14** | **11.78x** | 2420.4 | 296.5 | 463.1 | 16.45 | 17.76 | — |
+| 16 | SGLang 0.5.23 | 910.19 | 12.49x | 2250.1 | 248.6 | 438.8 | 15.75 | 17.22 | 0.93x (-7.0%), TPOT +0.70ms |
+| **32** | **wGInfer** | **1310.81** | **18.25x** | 3124.8 | 541.8 | 932.6 | 19.81 | 22.76 | — |
+| 32 | SGLang 0.5.23 | 1459.92 | 20.03x | 2805.6 | 464.2 | 835.5 | 18.42 | 21.35 | 0.90x (-10.2%), TPOT +1.39ms |
 
 > 说明：
-> 1. `C=1` 自动走 `B=1` Persistent CUDA Graph 极速路径（维持单并发 DRAM 带宽峰值水平）；`C>=2` 通过 batched GEMM + `split_qkv_rope_paged` + `batched_paged_decode_attention` + Chunked Prefill 扩展聚合吞吐，在 `C=32` 时达到 **`1310.83 tok/s`（`18.21x`）** 且 `0` 次抢占。
-> 2. 全部并发度均通过重复 prompt 批次隔离校验（`32` 个 token 逐位一致，无跨请求串扰）与零 KV 页泄漏检查（`free_pages == total_pages`）。
+> 1. 在 `C=1..32` 全档位上，`wGInfer`（无抢占、重复 prompt 批次隔离 32 token 逐位一致且零 KV 页泄漏）达到 **`SGLang 0.5.23` 聚合吞吐的 `90%–99%`**，同时少占约 **`1.5 GiB`** 显存（`4515–4617 MiB` vs `6127–6151 MiB`）；`C=1/2` 下 `wGInfer` Mean TTFT 更低（`29.1` vs `33.5 ms`、`53.7` vs `56.0 ms`）。
+> 2. **差距来源与口径备注**：当前 Phase 1 的 `wGInfer` 仅对 `B=1` 捕获 Persistent CUDA Graph，`B>=2` 均走 eager batched kernel 发射路径；而 `SGLang 0.5.23` 默认捕获了覆盖至 `BS=32` 的多 batch Decode CUDA Graph，因此在 `C=2..32` 上每步 Decode 快约 `0.57–1.39 ms`（总吞吐领先 `4.9%–10.2%`）。此外，`wGInfer` 直接返回 token ID，而 `SGLang` 包含异步 detokenizer 进程开销。
 
 复现命令：
 
 ```bash
+# 仅评测 wGInfer
 PYTHONPATH=python python test/benchmark_continuous_batching.py \
-  --model ~/models/DeepSeek-R1-Distill-Qwen-1.5B --device nvidia \
+  --backend wginfer --model ~/models/DeepSeek-R1-Distill-Qwen-1.5B --device nvidia \
   --isl 256 --osl 128 --concurrencies 1 2 4 8 16 32
+
+# 同口径对比 wGInfer vs SGLang 0.5.23（中间冷却 60s）
+PYTHONPATH=python python test/benchmark_continuous_batching.py \
+  --backend both --model ~/models/DeepSeek-R1-Distill-Qwen-1.5B --device nvidia \
+  --isl 256 --osl 128 --concurrencies 1 2 4 8 16 32 --cooldown 60
 ```
 
 ### 2. 精度验证（任务级）
