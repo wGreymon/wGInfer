@@ -27,6 +27,30 @@ py::dict cache_stats(const qwen2::KVCacheStats &stats) {
 constexpr char cache_stats_doc[] =
     "Return cached tokens for this sequence and reserved K/V bytes for its pool or continuous cache.";
 
+struct PyQwen2BatchItem {
+    py::object request_obj;
+    qwen2::Request *request = nullptr;
+    std::vector<int64_t> token_ids;
+    int top_k = 1;
+    float top_p = 1.0f;
+    float temperature = 1.0f;
+    bool compute_logits = true;
+
+    PyQwen2BatchItem(py::object req_obj, std::vector<int64_t> tokens,
+                     int k, float p, float temp, bool logits)
+        : request_obj(std::move(req_obj)),
+          request(request_obj.cast<qwen2::Request *>()),
+          token_ids(std::move(tokens)),
+          top_k(k),
+          top_p(p),
+          temperature(temp),
+          compute_logits(logits) {
+        if (!request) {
+            throw std::invalid_argument("Qwen2BatchItem: request must not be None");
+        }
+    }
+};
+
 class PyQwen2Model {
 public:
     PyQwen2Model(const qwen2::ModelMeta &meta, wginferDeviceType_t device, int device_id,
@@ -85,6 +109,28 @@ public:
             temperature);
     }
 
+    std::vector<int64_t> infer_batch(const std::vector<PyQwen2BatchItem> &items) const {
+        std::vector<qwen2::BatchItem> native_items;
+        native_items.reserve(items.size());
+        for (const auto &item : items) {
+            if (!item.request) {
+                throw std::invalid_argument("Qwen2BatchItem: request must not be None");
+            }
+            native_items.push_back(qwen2::BatchItem{
+                item.request,
+                item.token_ids.data(),
+                item.token_ids.size(),
+                item.top_k,
+                item.top_p,
+                item.temperature,
+                item.compute_logits,
+            });
+        }
+        // Keep `items` alive across the GIL-released call so Python request refs cannot drop.
+        py::gil_scoped_release release;
+        return model_->infer_batch(native_items);
+    }
+
 private:
     std::unique_ptr<qwen2::Model> model_;
 };
@@ -117,6 +163,20 @@ void bind_qwen2(py::module_ &m) {
         .def("reset_cache", &qwen2::Request::reset_cache, py::call_guard<py::gil_scoped_release>())
         .def("kv_cache_stats", [](const qwen2::Request &request) { return cache_stats(request.kv_cache_stats()); }, cache_stats_doc);
 
+    py::class_<PyQwen2BatchItem>(m, "Qwen2BatchItem")
+        .def(py::init<py::object, std::vector<int64_t>, int, float, float, bool>(),
+             py::arg("request"),
+             py::arg("token_ids"),
+             py::arg("top_k") = 1,
+             py::arg("top_p") = 1.0f,
+             py::arg("temperature") = 1.0f,
+             py::arg("compute_logits") = true)
+        .def_readonly("token_ids", &PyQwen2BatchItem::token_ids)
+        .def_readwrite("top_k", &PyQwen2BatchItem::top_k)
+        .def_readwrite("top_p", &PyQwen2BatchItem::top_p)
+        .def_readwrite("temperature", &PyQwen2BatchItem::temperature)
+        .def_readwrite("compute_logits", &PyQwen2BatchItem::compute_logits);
+
     py::class_<PyQwen2Model>(m, "Qwen2Model")
         .def(
             py::init<const qwen2::ModelMeta &, wginferDeviceType_t, int, std::optional<size_t>, size_t>(),
@@ -137,7 +197,12 @@ void bind_qwen2(py::module_ &m) {
             py::arg("top_k") = 1,
             py::arg("top_p") = 1.0f,
             py::arg("temperature") = 1.0f,
-            py::call_guard<py::gil_scoped_release>());
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "infer_batch",
+            &PyQwen2Model::infer_batch,
+            py::arg("items"),
+            "Run a ragged/mixed batch of Qwen2Request items and return next token IDs (-1 when compute_logits=False).");
 }
 
 } // namespace wginfer::pybind

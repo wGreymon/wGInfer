@@ -7,6 +7,7 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from .._wginfer.core import DataType
 from .._wginfer.core import DeviceType
+from .._wginfer.models import Qwen2BatchItem
 from .._wginfer.models import Qwen2Meta
 from .._wginfer.models import Qwen2Model
 from ..core import Tensor
@@ -254,6 +255,10 @@ class Qwen2:
     def create_request(self):
         """Create an independent sequence using this model's weights."""
         return self.model.create_request()
+
+    def infer_batch(self, items: Sequence[Qwen2BatchItem]) -> list[int]:
+        """Run a ragged/mixed batch of Qwen2BatchItem entries."""
+        return self.model.infer_batch(list(items))
 
     def load_weights(self) -> None:
         return None

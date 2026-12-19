@@ -2,12 +2,14 @@
 #include "../common/sampling.hpp"
 #include "../../core/wginfer_core.hpp"
 #include "../../device/runtime_api.hpp"
+#include "../../ops/rearrange/op.hpp"
 #include "../../utils.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 namespace wginfer::models::qwen2 {
@@ -424,6 +426,337 @@ int64_t Model::infer(Request &request, const int64_t *token_ids, size_t ntoken, 
     const WginferRuntimeAPI *api = wginfer::core::context().runtime().api();
     std::vector<float> host_logits = models::tensor_to_host_f32(last_logits, api);
     return models::sample_from_logits(host_logits, top_k, top_p, temperature);
+}
+
+std::vector<int64_t> Model::infer_batch(const std::vector<BatchItem> &items) {
+    if (items.empty()) {
+        return {};
+    }
+
+    std::lock_guard<std::mutex> lock(_execution);
+    std::unordered_set<const Request *> seen_requests;
+    seen_requests.reserve(items.size());
+    for (const auto &item : items) {
+        CHECK_ARGUMENT(item.request != nullptr, "infer_batch: item.request must not be null");
+        CHECK_ARGUMENT(&item.request->_model == this, "infer_batch: request does not belong to this model");
+        CHECK_ARGUMENT(seen_requests.insert(item.request).second, "infer_batch: duplicate request in batch");
+        CHECK_ARGUMENT(item.token_ids != nullptr, "infer_batch: item.token_ids must not be null");
+        item.request->check_append(item.ntoken);
+    }
+
+    // Preserve the single-request fast path (including B=1 CUDA Graph decode).
+    if (items.size() == 1 && items[0].compute_logits) {
+        KVPageTable::Reservation appended(items[0].request->_pages.get(),
+                                          items[0].request->_length + items[0].ntoken);
+        const int64_t token = infer(*items[0].request, items[0].token_ids, items[0].ntoken,
+                                    items[0].top_k, items[0].top_p, items[0].temperature);
+        appended.commit();
+        items[0].request->_length += items[0].ntoken;
+        return {token};
+    }
+
+    // Non-paged fallback executes each request sequentially.
+    if (!_pool) {
+        std::vector<int64_t> results(items.size(), -1);
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto &item = items[i];
+            if (item.compute_logits) {
+                results[i] = infer(*item.request, item.token_ids, item.ntoken,
+                                   item.top_k, item.top_p, item.temperature);
+            } else {
+                auto step_ids = acquire_step_ids(item.ntoken);
+                step_ids->load(item.token_ids);
+                forward_with_output_rows(*item.request, step_ids, step_ids,
+                                         item.ntoken, item.request->_length + item.ntoken, 1);
+            }
+            item.request->_length += item.ntoken;
+        }
+        return results;
+    }
+
+    // Reserve KV pages atomically for every request before modifying caches or launching compute.
+    std::vector<std::unique_ptr<KVPageTable::Reservation>> reservations;
+    reservations.reserve(items.size());
+    for (const auto &item : items) {
+        reservations.push_back(std::make_unique<KVPageTable::Reservation>(
+            item.request->_pages.get(), item.request->_length + item.ntoken));
+    }
+
+    // Pack decode requests (ntoken == 1) first, then prefill requests (ntoken > 1).
+    std::vector<size_t> order;
+    order.reserve(items.size());
+    size_t num_decode = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].ntoken == 1) {
+            order.push_back(i);
+            ++num_decode;
+        }
+    }
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].ntoken > 1) {
+            order.push_back(i);
+        }
+    }
+
+    const size_t page_size = _pool->pageSize();
+    size_t total_tokens = 0;
+    for (const auto &item : items) total_tokens += item.ntoken;
+
+    std::vector<int64_t> input_ids_host;
+    std::vector<int64_t> pos_ids_host;
+    std::vector<int64_t> slot_mapping_host;
+    input_ids_host.reserve(total_tokens);
+    pos_ids_host.reserve(total_tokens);
+    slot_mapping_host.reserve(total_tokens);
+
+    std::vector<size_t> item_q_offset(items.size(), 0);
+    std::vector<size_t> item_q_end(items.size(), 0);
+    size_t max_pages = 0;
+    size_t max_decode_total_len = 0;
+
+    for (size_t pos = 0; pos < order.size(); ++pos) {
+        const size_t orig = order[pos];
+        const auto &item = items[orig];
+        const auto &req = *item.request;
+        const auto &pids = req._pages->ids();
+        item_q_offset[orig] = input_ids_host.size();
+        for (size_t t = 0; t < item.ntoken; ++t) {
+            const size_t logical = req._length + t;
+            const size_t phys_row = static_cast<size_t>(pids.at(logical / page_size)) * page_size +
+                                    (logical % page_size);
+            input_ids_host.push_back(item.token_ids[t]);
+            pos_ids_host.push_back(static_cast<int64_t>(logical));
+            slot_mapping_host.push_back(static_cast<int64_t>(phys_row));
+        }
+        item_q_end[orig] = input_ids_host.size() - 1;
+        if (pos < num_decode) {
+            max_pages = std::max(max_pages, pids.size());
+            max_decode_total_len = std::max(max_decode_total_len, req._length + 1);
+        }
+    }
+
+    std::vector<size_t> logit_orig_indices;
+    logit_orig_indices.reserve(items.size());
+    bool logits_are_identity = true;
+    for (size_t orig = 0; orig < items.size(); ++orig) {
+        if (items[orig].compute_logits) {
+            if (item_q_end[orig] != logit_orig_indices.size()) {
+                logits_are_identity = false;
+            }
+            logit_orig_indices.push_back(orig);
+        }
+    }
+    const size_t num_logit_rows = logit_orig_indices.size();
+    if (num_logit_rows != total_tokens) {
+        logits_are_identity = false;
+    }
+
+    auto &ctx = core::context();
+    ctx.setDevice(_device_type, _device_id);
+    _graph_needs_sync_from_default = true;
+
+    auto step_ids = acquire_step_ids(total_tokens);
+    auto pos_ids = _batch_pos_ids.get({total_tokens}, WGINFER_DTYPE_I64, _device_type, _device_id);
+    auto slot_mapping = _batch_slot_mapping.get({total_tokens}, WGINFER_DTYPE_I64, _device_type, _device_id);
+    step_ids->load(input_ids_host.data());
+    pos_ids->load(pos_ids_host.data());
+    slot_mapping->load(slot_mapping_host.data());
+
+    tensor_t page_tables_dev;
+    tensor_t total_lens_dev;
+    if (num_decode > 0) {
+        std::vector<int32_t> pt_host(num_decode * max_pages, -1);
+        std::vector<int32_t> tl_host(num_decode, 0);
+        for (size_t d = 0; d < num_decode; ++d) {
+            const auto &req = *items[order[d]].request;
+            const auto &pids = req._pages->ids();
+            std::copy(pids.begin(), pids.end(), pt_host.begin() + static_cast<ptrdiff_t>(d * max_pages));
+            tl_host[d] = static_cast<int32_t>(req._length + 1);
+        }
+        page_tables_dev = _batch_page_tables.get({num_decode, max_pages}, WGINFER_DTYPE_I32, _device_type, _device_id);
+        total_lens_dev = _batch_total_lens.get({num_decode}, WGINFER_DTYPE_I32, _device_type, _device_id);
+        page_tables_dev->load(pt_host.data());
+        total_lens_dev->load(tl_host.data());
+    }
+
+    auto x = activation(_x, {total_tokens, _meta.hs});
+    ops::embedding(x, step_ids, _weights.in_embed);
+
+    if (!_norm_workspace) {
+        _norm_workspace = std::make_shared<core::StorageWorkspace>(ctx.runtime());
+    }
+    auto x_norm = Tensor::fromWorkspace(*_norm_workspace, x->shape(), x->dtype());
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(_meta.dh));
+    const size_t q_width = _meta.nh * _meta.dh;
+    const size_t kv_width = _meta.nkvh * _meta.dh;
+
+    if (_meta.nlayer > 0) {
+        ops::rms_norm(x_norm, x, _weights.attn_norm_w[0], _meta.epsilon);
+        for (size_t layer_idx = 0; layer_idx < _meta.nlayer; ++layer_idx) {
+            ctx.setDevice(_device_type, _device_id);
+
+            const auto &qw = _weights.attn_q_w[layer_idx];
+            const auto &kw = _weights.attn_k_w[layer_idx];
+            const auto &vw = _weights.attn_v_w[layer_idx];
+            const auto qb = optional_bias(_weights.attn_q_b[layer_idx]);
+            const auto kb = optional_bias(_weights.attn_k_b[layer_idx]);
+            const auto vb = optional_bias(_weights.attn_v_b[layer_idx]);
+            auto q_rope = activation(_q_rope, {total_tokens, _meta.nh, _meta.dh});
+            const auto &keys = _pool->keys(layer_idx);
+            const auto &values = _pool->values(layer_idx);
+
+            auto weights = _device_type == WGINFER_DEVICE_NVIDIA ? Tensor::joinRows({qw, kw, vw}) : nullptr;
+            auto bias = weights ? Tensor::joinRows({qb, kb, vb}) : nullptr;
+            if (weights && (bias || (!qb && !kb && !vb))) {
+                auto packed = activation(_qkv, {total_tokens, _meta.nh + 2 * _meta.nkvh, _meta.dh});
+                ops::linear(packed->view({total_tokens, q_width + 2 * kv_width}), x_norm, weights, bias);
+                ops::split_qkv_rope_paged(q_rope, keys, values, packed, pos_ids, slot_mapping, _meta.theta);
+            } else {
+                auto q_flat = activation(_q_flat, {total_tokens, q_width});
+                auto k_flat = activation(_k_flat, {total_tokens, kv_width});
+                auto v_flat = activation(_batch_v_flat, {total_tokens, kv_width});
+                auto k_rope_tmp = activation(_batch_k_rope, {total_tokens, _meta.nkvh, _meta.dh});
+                ops::linear(q_flat, x_norm, qw, qb);
+                ops::linear(k_flat, x_norm, kw, kb);
+                ops::linear(v_flat, x_norm, vw, vb);
+                ops::rope(q_rope, q_flat->view(q_rope->shape()), pos_ids, _meta.theta);
+                ops::rope(k_rope_tmp, k_flat->view(k_rope_tmp->shape()), pos_ids, _meta.theta);
+                auto v_view = v_flat->view({total_tokens, _meta.nkvh, _meta.dh});
+                if (_device_type == WGINFER_DEVICE_CPU) {
+                    const size_t row_bytes = kv_width * keys->elementSize();
+                    for (size_t t = 0; t < total_tokens; ++t) {
+                        const size_t slot = static_cast<size_t>(slot_mapping_host[t]);
+                        std::memcpy(keys->data() + slot * row_bytes, k_rope_tmp->data() + t * row_bytes, row_bytes);
+                        std::memcpy(values->data() + slot * row_bytes, v_view->data() + t * row_bytes, row_bytes);
+                    }
+                } else {
+                    for (size_t t = 0; t < total_tokens; ++t) {
+                        const size_t slot = static_cast<size_t>(slot_mapping_host[t]);
+                        ops::rearrange(keys->slice(0, slot, slot + 1), k_rope_tmp->slice(0, t, t + 1));
+                        ops::rearrange(values->slice(0, slot, slot + 1), v_view->slice(0, t, t + 1));
+                    }
+                }
+            }
+
+            if (layer_idx + 1 == _meta.nlayer && num_logit_rows == 0) {
+                continue;
+            }
+
+            auto attn_out = activation(_attn_out, {total_tokens, _meta.nh, _meta.dh});
+            if (num_decode == 1) {
+                const auto &req = *items[order[0]].request;
+                ops::paged_self_attention(attn_out->slice(0, 0, 1), q_rope->slice(0, 0, 1),
+                                          *req._pages, layer_idx, req._length + 1, scale);
+            } else if (num_decode >= 2) {
+                ops::batched_paged_decode_attention(
+                    attn_out->slice(0, 0, num_decode), q_rope->slice(0, 0, num_decode),
+                    keys, values, page_tables_dev, total_lens_dev,
+                    page_size, max_decode_total_len, scale);
+            }
+            for (size_t p = num_decode; p < order.size(); ++p) {
+                const size_t orig = order[p];
+                const auto &item = items[orig];
+                const size_t q_off = item_q_offset[orig];
+                ops::paged_self_attention(
+                    attn_out->slice(0, q_off, q_off + item.ntoken),
+                    q_rope->slice(0, q_off, q_off + item.ntoken),
+                    *item.request->_pages, layer_idx, item.request->_length + item.ntoken, scale);
+            }
+
+            auto attn_proj = activation(_attn_proj_out, {total_tokens, _meta.hs});
+            ops::linear(attn_proj, attn_out->view({total_tokens, q_width}), _weights.attn_o_w[layer_idx], nullptr);
+            ops::fused_add_rms_norm(x_norm, x, attn_proj, _weights.mlp_norm_w[layer_idx], _meta.epsilon);
+
+            auto gate = activation(_gate, {total_tokens, _meta.di});
+            auto packed_mlp = _device_type == WGINFER_DEVICE_NVIDIA
+                ? Tensor::joinRows({_weights.mlp_gate_w[layer_idx], _weights.mlp_up_w[layer_idx]})
+                : nullptr;
+            if (packed_mlp) {
+                auto gate_up = activation(_gate_up, {total_tokens, 2 * _meta.di});
+                ops::linear(gate_up, x_norm, packed_mlp, nullptr);
+                ops::swiglu_packed(gate, gate_up);
+            } else {
+                auto up = activation(_up, {total_tokens, _meta.di});
+                ops::linear(gate, x_norm, _weights.mlp_gate_w[layer_idx], nullptr);
+                ops::linear(up, x_norm, _weights.mlp_up_w[layer_idx], nullptr);
+                ops::swiglu(gate, gate, up);
+            }
+
+            auto mlp_out = activation(_mlp_out, {total_tokens, _meta.hs});
+            ops::linear(mlp_out, gate, _weights.mlp_down_w[layer_idx], nullptr);
+
+            if (layer_idx + 1 < _meta.nlayer) {
+                ops::fused_add_rms_norm(x_norm, x, mlp_out, _weights.attn_norm_w[layer_idx + 1], _meta.epsilon);
+            } else {
+                ops::fused_add_rms_norm(x_norm, x, mlp_out, _weights.out_norm_w, _meta.epsilon);
+            }
+        }
+    } else if (num_logit_rows > 0) {
+        ops::rms_norm(x_norm, x, _weights.out_norm_w, _meta.epsilon);
+    }
+
+    std::vector<int64_t> results(items.size(), -1);
+    if (num_logit_rows > 0) {
+        tensor_t norm_rows = x_norm;
+        if (!logits_are_identity) {
+            norm_rows = activation(_logits_in, {num_logit_rows, _meta.hs});
+            for (size_t r = 0; r < num_logit_rows; ++r) {
+                const size_t src_row = item_q_end[logit_orig_indices[r]];
+                ops::rearrange(norm_rows->slice(0, r, r + 1), x_norm->slice(0, src_row, src_row + 1));
+            }
+        }
+
+        ensure_tensor(_logits, {num_logit_rows, _meta.voc}, _meta.dtype);
+        ops::linear(_logits, norm_rows, _weights.out_embed, nullptr);
+
+        bool all_greedy = true;
+        for (size_t orig : logit_orig_indices) {
+            if (items[orig].top_k != 1 && items[orig].temperature > 0.0f) {
+                all_greedy = false;
+                break;
+            }
+        }
+
+        const WginferRuntimeAPI *api = ctx.runtime().api();
+        const wginferMemcpyKind_t copy_kind =
+            (_device_type == WGINFER_DEVICE_CPU) ? WGINFER_MEMCPY_H2H : WGINFER_MEMCPY_D2H;
+        if (all_greedy) {
+            ensure_tensor(_max_idx, {num_logit_rows}, WGINFER_DTYPE_I64);
+            ensure_tensor(_max_val, {num_logit_rows}, _meta.dtype);
+            ops::argmax_rows(_max_idx, _max_val, _logits);
+            std::vector<int64_t> host_ids(num_logit_rows, 0);
+            api->memcpy_sync(host_ids.data(), _max_idx->data(), num_logit_rows * sizeof(int64_t), copy_kind);
+            for (size_t r = 0; r < num_logit_rows; ++r) {
+                results[logit_orig_indices[r]] = host_ids[r];
+            }
+        } else {
+            ensure_tensor(_max_idx, {1}, WGINFER_DTYPE_I64);
+            ensure_tensor(_max_val, {1}, _meta.dtype);
+            for (size_t r = 0; r < num_logit_rows; ++r) {
+                const size_t orig = logit_orig_indices[r];
+                const auto &item = items[orig];
+                tensor_t row_logits = _logits->slice(0, r, r + 1)->view({_meta.voc});
+                if (item.top_k == 1 || item.temperature <= 0.0f) {
+                    ops::argmax(_max_idx, _max_val, row_logits);
+                    int64_t host_result = 0;
+                    api->memcpy_sync(&host_result, _max_idx->data(), sizeof(int64_t), copy_kind);
+                    results[orig] = host_result;
+                } else {
+                    std::vector<float> host_logits = models::tensor_to_host_f32(row_logits, api);
+                    results[orig] = models::sample_from_logits(host_logits, item.top_k, item.top_p, item.temperature);
+                }
+            }
+        }
+    }
+
+    for (auto &res : reservations) {
+        res->commit();
+    }
+    for (const auto &item : items) {
+        item.request->_length += item.ntoken;
+    }
+    return results;
 }
 
 } // namespace wginfer::models::qwen2

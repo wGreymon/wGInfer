@@ -95,6 +95,16 @@ public:
     std::vector<int32_t> page_ids() const;
 };
 
+struct BatchItem {
+    Request *request = nullptr;
+    const int64_t *token_ids = nullptr;
+    size_t ntoken = 0;
+    int top_k = 1;
+    float top_p = 1.0f;
+    float temperature = 1.0f;
+    bool compute_logits = true;
+};
+
 // 模型类
 class Model {
     friend class Request;
@@ -124,6 +134,13 @@ private:
     TensorBuffer _gate_up;       // Packed gate+up projection [seqlen, 2 * di]
     TensorBuffer _mlp_out;       // MLP 输出 [seqlen, hs]
     tensor_t _logits;        // 输出 logits [output_rows, voc]
+    TensorBuffer _logits_in; // 收集需要计算 logits 的隐状态 [L, hs]
+    TensorBuffer _batch_v_flat;
+    TensorBuffer _batch_k_rope;
+    TensorBuffer _batch_pos_ids;
+    TensorBuffer _batch_slot_mapping;
+    TensorBuffer _batch_page_tables;
+    TensorBuffer _batch_total_lens;
     std::shared_ptr<core::StorageWorkspace> _step_ids_workspace;
     tensor_t _max_idx;       // argmax 索引缓存 [1]
     tensor_t _max_val;       // argmax 值缓存 [1]
@@ -162,6 +179,8 @@ public:
         int top_k = 1,
         float top_p = 1.0f,
         float temperature = 1.0f);
+
+    std::vector<int64_t> infer_batch(const std::vector<BatchItem> &items);
 
     std::unique_ptr<Request> create_request();
 
