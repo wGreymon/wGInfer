@@ -118,4 +118,40 @@ void self_attention(std::byte *attn_val,
         EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
     }
 }
+
+void batched_paged_decode_attention(
+    std::byte *attn_val,
+    const std::byte *q,
+    const std::byte *k_cache,
+    const std::byte *v_cache,
+    const int32_t *page_tables,
+    const int32_t *total_lens,
+    wginferDataType_t dtype,
+    size_t batch,
+    size_t nhead,
+    size_t nkvhead,
+    size_t d,
+    size_t dv,
+    size_t max_pages,
+    size_t page_size,
+    float scale) {
+    size_t elem_size = 0;
+    switch (dtype) {
+    case WGINFER_DTYPE_F32: elem_size = sizeof(float); break;
+    case WGINFER_DTYPE_F16: elem_size = sizeof(wginfer::fp16_t); break;
+    case WGINFER_DTYPE_BF16: elem_size = sizeof(wginfer::bf16_t); break;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(dtype);
+    }
+    const size_t q_stride = nhead * d * elem_size;
+    const size_t out_stride = nhead * dv * elem_size;
+    const size_t max_len = max_pages * page_size;
+    for (size_t b = 0; b < batch; ++b) {
+        const int32_t len = total_lens[b];
+        CHECK_ARGUMENT(len > 0 && static_cast<size_t>(len) <= max_len,
+                       "batched_paged_decode_attention: total_len out of range");
+        self_attention(attn_val + b * out_stride, q + b * q_stride, k_cache, v_cache,
+                       dtype, 1, nhead, nkvhead, d, dv, static_cast<size_t>(len), scale,
+                       page_tables + b * max_pages, page_size);
+    }
+}
 } // namespace wginfer::ops::cpu

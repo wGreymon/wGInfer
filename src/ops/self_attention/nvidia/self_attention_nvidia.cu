@@ -1350,6 +1350,370 @@ __global__ void flash_attention_kernel(T *__restrict__ out,
     }
 }
 
+template <typename T>
+__global__ void batched_paged_decode_splits_kernel(
+    T *out,
+    float *partials_v,
+    float *partials_stats,
+    const T *q,
+    const T *k_cache,
+    const T *v_cache,
+    const int32_t *page_tables,
+    const int32_t *total_lens,
+    size_t nhead,
+    size_t nkvhead,
+    size_t d,
+    size_t dv,
+    size_t max_pages,
+    size_t page_size,
+    float scale) {
+    const size_t split = static_cast<size_t>(blockIdx.x);
+    const size_t num_splits = static_cast<size_t>(gridDim.x);
+    const size_t head = static_cast<size_t>(blockIdx.y);
+    const size_t b = static_cast<size_t>(blockIdx.z);
+    const size_t row = b * nhead + head;
+    const size_t kv_head = head * nkvhead / nhead;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t total_len = static_cast<size_t>(total_lens[b]);
+    const size_t chunk = (total_len + num_splits - 1) / num_splits;
+    const size_t start_k = split * chunk;
+    const size_t end_k = min(total_len, start_k + chunk);
+
+    if (start_k >= end_k) {
+        if (num_splits > 1 && tid == 0) {
+            float *stats = partials_stats + (row * num_splits + split) * 2;
+            stats[0] = -INFINITY;
+            stats[1] = 0.0f;
+        }
+        return;
+    }
+
+    extern __shared__ float smem[];
+    float *s_q = smem;
+    float *s_acc = smem + d;
+    __shared__ size_t s_rows[decode_keys_per_tile];
+    __shared__ float s_scores[decode_keys_per_tile];
+    __shared__ float s_alpha;
+    __shared__ float s_m_prev;
+    __shared__ float s_l_prev;
+
+    const T *q_row = q + row * d;
+    for (size_t col = tid; col < d; col += decode_threads) {
+        s_q[col] = to_float(q_row[col]);
+    }
+    for (size_t col = tid; col < dv; col += decode_threads) {
+        s_acc[col] = 0.0f;
+    }
+    if (tid == 0) {
+        s_m_prev = -INFINITY;
+        s_l_prev = 0.0f;
+    }
+    __syncthreads();
+
+    const int32_t *page_ids = page_tables + b * max_pages;
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+
+    for (size_t tile_start = start_k; tile_start < end_k; tile_start += decode_keys_per_tile) {
+        const int count = static_cast<int>(min(end_k - tile_start, static_cast<size_t>(decode_keys_per_tile)));
+        if (tid < count) {
+            s_rows[tid] = physical_row<true>(tile_start + tid, page_ids, page_size) * nkvhead + kv_head;
+        }
+        __syncthreads();
+
+        for (int key = warp; key < count; key += decode_threads / 32) {
+            float dot = 0.0f;
+            const T *k_row = k_cache + s_rows[key] * d;
+            for (size_t col = lane; col < d; col += 32) {
+                dot += s_q[col] * to_float(k_row[col]);
+            }
+            dot = warp_sum(dot);
+            if (lane == 0) s_scores[key] = dot * scale;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float maximum = -INFINITY;
+            for (int key = lane; key < count; key += 32) {
+                maximum = fmaxf(maximum, s_scores[key]);
+            }
+            for (int delta = 16; delta > 0; delta /= 2) {
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
+            }
+            const float m_new = fmaxf(m_prev, maximum);
+            const float alpha = (l_prev > 0.0f && isfinite(m_new)) ? expf(m_prev - m_new) : 0.0f;
+            float tile_sum = 0.0f;
+            for (int key = lane; key < count; key += 32) {
+                const float w = isfinite(m_new) ? expf(s_scores[key] - m_new) : 0.0f;
+                s_scores[key] = w;
+                tile_sum += w;
+            }
+            tile_sum = warp_sum(tile_sum);
+            m_prev = m_new;
+            l_prev = l_prev * alpha + tile_sum;
+            if (lane == 0) {
+                s_alpha = alpha;
+                s_m_prev = m_prev;
+                s_l_prev = l_prev;
+            }
+        }
+        __syncthreads();
+
+        const float alpha = s_alpha;
+        for (size_t col = tid; col < dv; col += decode_threads) {
+            float acc = s_acc[col] * alpha;
+            for (int key = 0; key < count; ++key) {
+                acc += s_scores[key] * to_float(v_cache[s_rows[key] * dv + col]);
+            }
+            s_acc[col] = acc;
+        }
+        __syncthreads();
+    }
+
+    if (num_splits == 1) {
+        const float inv_l = (s_l_prev > 0.0f) ? (1.0f / s_l_prev) : 0.0f;
+        T *out_row = out + row * dv;
+        for (size_t col = tid; col < dv; col += decode_threads) {
+            out_row[col] = from_float<T>(s_acc[col] * inv_l);
+        }
+    } else {
+        float *partial = partials_v + (row * num_splits + split) * dv;
+        for (size_t col = tid; col < dv; col += decode_threads) {
+            partial[col] = s_acc[col];
+        }
+        if (tid == 0) {
+            float *stats = partials_stats + (row * num_splits + split) * 2;
+            stats[0] = s_m_prev;
+            stats[1] = s_l_prev;
+        }
+    }
+}
+
+template <typename T, int WIDTH>
+__global__ void batched_grouped_paged_decode_splits_kernel(
+    T *out,
+    float *partials_v,
+    float *partials_stats,
+    const T *q,
+    const T *k_cache,
+    const T *v_cache,
+    const int32_t *page_tables,
+    const int32_t *total_lens,
+    size_t kv_heads,
+    size_t heads_per_kv,
+    size_t max_pages,
+    size_t page_size,
+    float scale) {
+    constexpr int heads_per_block = decode_heads_per_block;
+    constexpr int columns = WIDTH / 32;
+    constexpr int warps = decode_threads / 32;
+    const size_t split = static_cast<size_t>(blockIdx.x);
+    const size_t num_splits = static_cast<size_t>(gridDim.x);
+    const size_t kv_head = static_cast<size_t>(blockIdx.y) % kv_heads;
+    const size_t group_offset = (static_cast<size_t>(blockIdx.y) / kv_heads) * heads_per_block;
+    const size_t b = static_cast<size_t>(blockIdx.z);
+    const int heads = static_cast<int>(min(static_cast<size_t>(heads_per_block), heads_per_kv - group_offset));
+    const size_t nhead = kv_heads * heads_per_kv;
+    const size_t first_head = kv_head * heads_per_kv + group_offset;
+    const size_t row_base = b * nhead + first_head;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const size_t total_len = static_cast<size_t>(total_lens[b]);
+    const size_t chunk = (total_len + num_splits - 1) / num_splits;
+    const size_t start_k = split * chunk;
+    const size_t end_k = min(total_len, start_k + chunk);
+
+    if (start_k >= end_k) {
+        if (num_splits > 1 && tid < heads) {
+            float *stats = partials_stats + ((row_base + tid) * num_splits + split) * 2;
+            stats[0] = -INFINITY;
+            stats[1] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ size_t s_rows[decode_keys_per_tile];
+    __shared__ float s_scores[heads_per_block][decode_keys_per_tile];
+    __shared__ float s_alpha[heads_per_block];
+    __shared__ float s_m[heads_per_block];
+    __shared__ float s_l[heads_per_block];
+    __shared__ float numerators[warps][heads_per_block][WIDTH];
+
+    using Pack = DecodePack<T>;
+    constexpr int elements = sizeof(Pack) / sizeof(T);
+    constexpr int lanes_per_key = WIDTH / elements;
+    constexpr int keys_per_round = decode_threads / lanes_per_key;
+    const int pack_col = lane % lanes_per_key;
+    const unsigned subgroup_mask = (0xffffffffu >> (32 - lanes_per_key)) << (lane - pack_col);
+    const auto *query_packs = reinterpret_cast<const Pack *>(q);
+    const auto *key_packs = reinterpret_cast<const Pack *>(k_cache);
+
+    float query[heads_per_block][elements] = {};
+#pragma unroll
+    for (int h = 0; h < heads_per_block; ++h) {
+        if (h < heads) {
+            const Pack pack = query_packs[(row_base + h) * lanes_per_key + pack_col];
+#pragma unroll
+            for (int c = 0; c < elements; ++c) query[h][c] = to_float(pack.values[c]);
+        }
+    }
+
+    float accum[heads_per_block][columns] = {};
+    float m_prev = -INFINITY;
+    float l_prev = 0.0f;
+    const int32_t *page_ids = page_tables + b * max_pages;
+
+    for (size_t tile_start = start_k; tile_start < end_k; tile_start += decode_keys_per_tile) {
+        const int count = static_cast<int>(min(end_k - tile_start, static_cast<size_t>(decode_keys_per_tile)));
+        if (tid < count) {
+            s_rows[tid] = physical_row<true>(tile_start + tid, page_ids, page_size) * kv_heads + kv_head;
+        }
+        __syncthreads();
+
+        for (int key = tid / lanes_per_key; key < count; key += keys_per_round) {
+            const Pack pack = key_packs[s_rows[key] * lanes_per_key + pack_col];
+            float dots[heads_per_block] = {};
+#pragma unroll
+            for (int c = 0; c < elements; ++c) {
+                const float kval = to_float(pack.values[c]);
+#pragma unroll
+                for (int h = 0; h < heads_per_block; ++h) dots[h] += query[h][c] * kval;
+            }
+#pragma unroll
+            for (int h = 0; h < heads_per_block; ++h) {
+                if (h < heads) {
+                    float dot = dots[h];
+                    for (int delta = lanes_per_key / 2; delta > 0; delta /= 2) {
+                        dot += __shfl_down_sync(subgroup_mask, dot, delta, lanes_per_key);
+                    }
+                    if (pack_col == 0) s_scores[h][key] = dot * scale;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp < heads) {
+            const int h = warp;
+            const float a = lane < count ? s_scores[h][lane] : -INFINITY;
+            const float bval = (lane + 32 < count) ? s_scores[h][lane + 32] : -INFINITY;
+            float maximum = fmaxf(a, bval);
+            for (int delta = 16; delta > 0; delta /= 2) {
+                maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
+            }
+            const float m_new = fmaxf(m_prev, maximum);
+            const float alpha = (l_prev > 0.0f && isfinite(m_new)) ? expf(m_prev - m_new) : 0.0f;
+            const float wa = (lane < count && isfinite(m_new)) ? expf(a - m_new) : 0.0f;
+            const float wb = (lane + 32 < count && isfinite(m_new)) ? expf(bval - m_new) : 0.0f;
+            s_scores[h][lane] = wa;
+            s_scores[h][lane + 32] = wb;
+            const float tile_sum = warp_sum(wa + wb);
+            m_prev = m_new;
+            l_prev = l_prev * alpha + tile_sum;
+            if (lane == 0) {
+                s_alpha[h] = alpha;
+                s_m[h] = m_prev;
+                s_l[h] = l_prev;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int h = 0; h < heads_per_block; ++h) {
+            if (h < heads) {
+                const float alpha = s_alpha[h];
+#pragma unroll
+                for (int c = 0; c < columns; ++c) accum[h][c] *= alpha;
+            }
+        }
+        for (int key = warp; key < count; key += warps) {
+#pragma unroll
+            for (int c = 0; c < columns; ++c) {
+                const float value = to_float(v_cache[s_rows[key] * WIDTH + c * 32 + lane]);
+#pragma unroll
+                for (int h = 0; h < heads_per_block; ++h) {
+                    if (h < heads) accum[h][c] += s_scores[h][key] * value;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int h = 0; h < heads_per_block; ++h) {
+        if (h < heads) {
+#pragma unroll
+            for (int c = 0; c < columns; ++c) numerators[warp][h][c * 32 + lane] = accum[h][c];
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < heads * WIDTH; i += decode_threads) {
+        const int h = i / WIDTH;
+        const int col = i % WIDTH;
+        float val = 0.0f;
+#pragma unroll
+        for (int w = 0; w < warps; ++w) val += numerators[w][h][col];
+        if (num_splits == 1) {
+            const float inv_l = (s_l[h] > 0.0f) ? (1.0f / s_l[h]) : 0.0f;
+            out[(row_base + h) * WIDTH + col] = from_float<T>(val * inv_l);
+        } else {
+            partials_v[((row_base + h) * num_splits + split) * WIDTH + col] = val;
+        }
+    }
+    if (num_splits > 1 && tid < heads) {
+        float *stats = partials_stats + ((row_base + tid) * num_splits + split) * 2;
+        stats[0] = s_m[tid];
+        stats[1] = s_l[tid];
+    }
+}
+
+template <typename T>
+__global__ void batched_merge_decode_kernel(
+    T *out,
+    const float *partials_v,
+    const float *partials_stats,
+    size_t num_splits,
+    size_t dv) {
+    const size_t nhead = static_cast<size_t>(gridDim.x);
+    const size_t batch = static_cast<size_t>(gridDim.y);
+    const size_t row = static_cast<size_t>(blockIdx.y) * nhead + static_cast<size_t>(blockIdx.x);
+    const int tid = threadIdx.x;
+    __shared__ float s_scales[32];
+    __shared__ float s_inv_denom;
+
+    if (tid < 32) {
+        const float m = (static_cast<size_t>(tid) < num_splits) ? partials_stats[(row * num_splits + tid) * 2] : -INFINITY;
+        const float l = (static_cast<size_t>(tid) < num_splits) ? partials_stats[(row * num_splits + tid) * 2 + 1] : 0.0f;
+        float row_max = (l > 0.0f) ? m : -INFINITY;
+        for (int delta = 16; delta > 0; delta /= 2) {
+            row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffff, row_max, delta));
+        }
+        const float scale = (l > 0.0f && isfinite(row_max)) ? expf(m - row_max) : 0.0f;
+        s_scales[tid] = scale;
+        const float denom = warp_sum(l * scale);
+        if (tid == 0) s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+
+    (void)batch;
+    const float *pv = partials_v + row * num_splits * dv;
+    T *out_row = out + row * dv;
+    const float inv_denom = s_inv_denom;
+    for (size_t col = tid; col < dv; col += decode_threads) {
+        float acc = 0.0f;
+        for (size_t s = 0; s < num_splits; ++s) {
+            const float sc = s_scales[s];
+            if (sc > 0.0f) acc += pv[s * dv + col] * sc;
+        }
+        out_row[col] = from_float<T>(acc * inv_denom);
+    }
+}
+
 } // namespace
 
 namespace wginfer::ops::nvidia {
@@ -1602,6 +1966,75 @@ void contiguous_decode_attention_device(
     default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void batched_paged_decode_attention(
+    std::byte *attn_val, const std::byte *q, const std::byte *k_cache, const std::byte *v_cache,
+    const int32_t *page_tables, const int32_t *total_lens, wginferDataType_t type,
+    size_t batch, size_t nhead, size_t nkvhead, size_t d, size_t dv,
+    size_t max_pages, size_t page_size, size_t max_total_len, float scale,
+    wginferStream_t stream) {
+    if (batch == 0 || nhead == 0 || nkvhead == 0 || d == 0 || dv == 0 || max_total_len == 0) {
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    size_t num_splits = 1;
+    if (max_total_len > 128 && batch * nhead < 64) {
+        const size_t desired = CEIL(max_total_len, static_cast<size_t>(128));
+        const size_t cap = std::max<size_t>(1, static_cast<size_t>(1024) / (batch * nhead));
+        num_splits = std::min<size_t>(32, std::min(desired, cap));
+    }
+
+    float *partials_v = nullptr;
+    float *partials_stats = nullptr;
+    if (num_splits > 1) {
+        partials_v = decode_partials(batch * nhead, num_splits, dv);
+        partials_stats = partials_v + batch * nhead * num_splits * dv;
+    }
+
+    auto launch = [&](auto *typed) {
+        using T = std::remove_pointer_t<decltype(typed)>;
+        T *out = reinterpret_cast<T *>(attn_val);
+        const T *query = reinterpret_cast<const T *>(q);
+        const T *keys = reinterpret_cast<const T *>(k_cache);
+        const T *values = reinterpret_cast<const T *>(v_cache);
+        const auto addresses = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k_cache);
+        if (nhead > nkvhead && d == dv && (d == 64 || d == 128) && (addresses % alignof(DecodePack<T>) == 0)) {
+            const size_t heads_per_kv = nhead / nkvhead;
+            const dim3 grid(
+                static_cast<unsigned>(num_splits),
+                static_cast<unsigned>(nkvhead * CEIL(heads_per_kv, static_cast<size_t>(decode_heads_per_block))),
+                static_cast<unsigned>(batch));
+            auto kernel = d == 64 ? batched_grouped_paged_decode_splits_kernel<T, 64>
+                                  : batched_grouped_paged_decode_splits_kernel<T, 128>;
+            kernel<<<grid, decode_threads, 0, cuda_stream>>>(
+                out, partials_v, partials_stats, query, keys, values, page_tables, total_lens,
+                nkvhead, heads_per_kv, max_pages, page_size, scale);
+        } else {
+            const size_t smem_bytes = (d + dv) * sizeof(float);
+            CHECK_ARGUMENT(smem_bytes <= 48 * 1024,
+                           "batched_paged_decode_attention: head dimensions exceed shared memory budget");
+            const dim3 grid(static_cast<unsigned>(num_splits), static_cast<unsigned>(nhead),
+                            static_cast<unsigned>(batch));
+            batched_paged_decode_splits_kernel<T><<<grid, decode_threads, smem_bytes, cuda_stream>>>(
+                out, partials_v, partials_stats, query, keys, values, page_tables, total_lens,
+                nhead, nkvhead, d, dv, max_pages, page_size, scale);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (num_splits > 1) {
+            const dim3 merge_grid(static_cast<unsigned>(nhead), static_cast<unsigned>(batch));
+            batched_merge_decode_kernel<T><<<merge_grid, decode_threads, 0, cuda_stream>>>(
+                out, partials_v, partials_stats, num_splits, dv);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+
+    switch (type) {
+    case WGINFER_DTYPE_F32: launch(static_cast<float *>(nullptr)); break;
+    case WGINFER_DTYPE_F16: launch(static_cast<half *>(nullptr)); break;
+    case WGINFER_DTYPE_BF16: launch(static_cast<__nv_bfloat16 *>(nullptr)); break;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
 }
 
 } // namespace wginfer::ops::nvidia

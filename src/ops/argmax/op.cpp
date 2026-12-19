@@ -56,4 +56,32 @@ void argmax(tensor_t max_idx, tensor_t max_val, tensor_t vals) {
     }
 
 }
+
+void argmax_rows(tensor_t max_idx, tensor_t max_val, tensor_t vals) {
+    CHECK_SAME_DEVICE(max_idx, max_val, vals);
+    CHECK_ARGUMENT(vals->ndim() == 2, "argmax_rows: vals must be 2D [rows, cols]");
+    const size_t rows = vals->shape()[0];
+    const size_t cols = vals->shape()[1];
+    CHECK_ARGUMENT(max_idx->ndim() == 1 && max_idx->numel() == rows, "argmax_rows: max_idx must be [rows]");
+    CHECK_ARGUMENT(max_val->ndim() == 1 && max_val->numel() == rows, "argmax_rows: max_val must be [rows]");
+    CHECK_SAME_DTYPE(max_idx->dtype(), WGINFER_DTYPE_I64);
+    CHECK_SAME_DTYPE(max_val->dtype(), vals->dtype());
+    ASSERT(max_idx->isContiguous() && max_val->isContiguous() && vals->isContiguous(),
+           "argmax_rows: max_idx, max_val and vals must be contiguous");
+    if (rows == 0) return;
+
+    wginfer::core::context().setDevice(vals->deviceType(), vals->deviceId());
+    switch (vals->deviceType()) {
+    case WGINFER_DEVICE_CPU:
+        return cpu::argmax_rows(reinterpret_cast<int64_t *>(max_idx->data()), max_val->data(), vals->data(),
+                                vals->dtype(), rows, cols);
+#ifdef ENABLE_NVIDIA_API
+    case WGINFER_DEVICE_NVIDIA:
+        return nvidia::argmax_rows(reinterpret_cast<int64_t *>(max_idx->data()),
+                                   max_val->data(), vals->data(), vals->dtype(), rows, cols);
+#endif
+    default:
+        EXCEPTION_UNSUPPORTED_DEVICE;
+    }
+}
 } // namespace wginfer::ops

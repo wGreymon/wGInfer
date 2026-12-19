@@ -17,4 +17,12 @@ void argmax(int64_t *max_idx,
             wginferStream_t stream = nullptr,
             std::byte *workspace = nullptr);
 
+void argmax_rows(int64_t *max_idx,
+                 std::byte *max_val,
+                 const std::byte *vals,
+                 wginferDataType_t type,
+                 size_t rows,
+                 size_t cols,
+                 wginferStream_t stream = nullptr);
+
 } // namespace wginfer::ops::nvidia

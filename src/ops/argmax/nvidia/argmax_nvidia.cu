@@ -105,6 +105,67 @@ __global__ void argmax_stage2_kernel(int64_t *max_idx, T *max_val,
     }
 }
 
+template <typename T, int BLOCK_SIZE>
+__global__ void argmax_rows_kernel(int64_t *max_idx, T *max_val, const T *vals, size_t cols) {
+    const size_t row = static_cast<size_t>(blockIdx.x);
+    if (cols == 0) {
+        if (threadIdx.x == 0) {
+            max_idx[row] = 0;
+            max_val[row] = from_float<T>(0.0f);
+        }
+        return;
+    }
+    const T *row_vals = vals + row * cols;
+    float best_val = -INFINITY;
+    int64_t best_idx = -1;
+
+    if ((reinterpret_cast<uintptr_t>(row_vals) & 0xF) == 0) {
+        constexpr int VEC = static_cast<int>(sizeof(uint4) / sizeof(T));
+        const size_t n_packs = cols / VEC;
+        const uint4 *vec_vals = reinterpret_cast<const uint4 *>(row_vals);
+        for (size_t p = threadIdx.x; p < n_packs; p += BLOCK_SIZE) {
+            const uint4 u = vec_vals[p];
+            const T *elems = reinterpret_cast<const T *>(&u);
+            const size_t base = p * VEC;
+#pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                const float v = to_float(elems[j]);
+                const int64_t idx = static_cast<int64_t>(base + j);
+                if (wginfer::cuda::is_better(v, idx, best_val, best_idx)) {
+                    best_val = v;
+                    best_idx = idx;
+                }
+            }
+        }
+        const size_t tail_start = n_packs * VEC;
+        for (size_t i = tail_start + threadIdx.x; i < cols; i += BLOCK_SIZE) {
+            const float v = to_float(row_vals[i]);
+            const int64_t idx = static_cast<int64_t>(i);
+            if (wginfer::cuda::is_better(v, idx, best_val, best_idx)) {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < cols; i += BLOCK_SIZE) {
+            const float v = to_float(row_vals[i]);
+            const int64_t idx = static_cast<int64_t>(i);
+            if (wginfer::cuda::is_better(v, idx, best_val, best_idx)) {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+    }
+
+    float final_val = -INFINITY;
+    int64_t final_idx = -1;
+    wginfer::cuda::block_argmax_reduce<BLOCK_SIZE>(best_val, best_idx, final_val, final_idx);
+    if (threadIdx.x == 0) {
+        max_idx[row] = final_idx;
+        max_val[row] = from_float<T>(final_val);
+    }
+}
+
 } // namespace
 
 namespace wginfer::ops::nvidia {
@@ -164,6 +225,28 @@ void argmax(int64_t *max_idx, std::byte *max_val, const std::byte *vals, wginfer
     default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
     }
 
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void argmax_rows(int64_t *max_idx, std::byte *max_val, const std::byte *vals,
+                 wginferDataType_t type, size_t rows, size_t cols, wginferStream_t stream) {
+    if (rows == 0) return;
+    if (rows == 1) {
+        argmax(max_idx, max_val, vals, type, cols, stream);
+        return;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto launch = [&](auto *typed) {
+        using T = std::remove_pointer_t<decltype(typed)>;
+        argmax_rows_kernel<T, 256><<<static_cast<unsigned>(rows), 256, 0, cuda_stream>>>(
+            max_idx, reinterpret_cast<T *>(max_val), reinterpret_cast<const T *>(vals), cols);
+    };
+    switch (type) {
+    case WGINFER_DTYPE_F32: launch(static_cast<float *>(nullptr)); break;
+    case WGINFER_DTYPE_F16: launch(static_cast<half *>(nullptr)); break;
+    case WGINFER_DTYPE_BF16: launch(static_cast<__nv_bfloat16 *>(nullptr)); break;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

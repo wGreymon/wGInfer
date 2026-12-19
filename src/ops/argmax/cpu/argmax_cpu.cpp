@@ -67,4 +67,18 @@ void argmax(int64_t *max_idx, std::byte *max_val, const std::byte *vals, wginfer
             EXCEPTION_UNSUPPORTED_DATATYPE(type);
         }
     }
+
+void argmax_rows(int64_t *max_idx, std::byte *max_val, const std::byte *vals,
+                 wginferDataType_t type, size_t rows, size_t cols) {
+    size_t elem_size = 0;
+    switch (type) {
+    case WGINFER_DTYPE_F32: elem_size = sizeof(float); break;
+    case WGINFER_DTYPE_BF16: elem_size = sizeof(wginfer::bf16_t); break;
+    case WGINFER_DTYPE_F16: elem_size = sizeof(wginfer::fp16_t); break;
+    default: EXCEPTION_UNSUPPORTED_DATATYPE(type);
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        argmax(max_idx + r, max_val + r * elem_size, vals + r * cols * elem_size, type, cols);
+    }
+}
 } // namespace wginfer::ops::cpu

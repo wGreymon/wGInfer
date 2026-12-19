@@ -4,6 +4,8 @@
 #include "../../core/wginfer_core.hpp"
 #include "../../utils.hpp"
 
+#include <cstring>
+
 #include "cpu/rope_cpu.hpp"
 #ifdef ENABLE_NVIDIA_API
 #include "nvidia/rope_nvidia.cuh"
@@ -97,5 +99,59 @@ void split_qkv_rope(tensor_t q, tensor_t k, tensor_t v, tensor_t packed, tensor_
     rope(q, packed->slice(1, 0, q_heads)->contiguous(), pos_ids, theta);
     rope(k, packed->slice(1, q_heads, q_heads + kv_heads)->contiguous(), pos_ids, theta);
     rearrange(v, packed->slice(1, q_heads + kv_heads, q_heads + 2 * kv_heads));
+}
+
+void split_qkv_rope_paged(tensor_t q, tensor_t k_cache, tensor_t v_cache, tensor_t packed,
+                          tensor_t pos_ids, tensor_t slot_mapping, float theta) {
+    CHECK_SAME_DEVICE(q, k_cache, v_cache, packed, pos_ids, slot_mapping);
+    CHECK_SAME_DTYPE(q->dtype(), k_cache->dtype(), v_cache->dtype(), packed->dtype());
+    CHECK_ARGUMENT(q->ndim() == 3 && k_cache->ndim() == 3 && v_cache->shape() == k_cache->shape() &&
+                   packed->ndim() == 3, "split_qkv_rope_paged expects [tokens, heads, dim] tensors");
+    const size_t rows = q->shape()[0];
+    const size_t q_heads = q->shape()[1];
+    const size_t kv_heads = k_cache->shape()[1];
+    const size_t total_slots = k_cache->shape()[0];
+    const size_t dim = q->shape()[2];
+    CHECK_ARGUMENT(q_heads > 0 && kv_heads > 0 && k_cache->shape()[2] == dim && dim > 0 && (dim % 2) == 0 &&
+                   theta > 0.0f && packed->shape()[0] == rows &&
+                   packed->shape()[1] == q_heads + 2 * kv_heads && packed->shape()[2] == dim,
+                   "incompatible packed Q/K/V or paged cache layout");
+    CHECK_ARGUMENT(pos_ids->ndim() == 1 && pos_ids->numel() == rows && pos_ids->dtype() == WGINFER_DTYPE_I64,
+                   "split_qkv_rope_paged requires one int64 position per token");
+    CHECK_ARGUMENT(slot_mapping->ndim() == 1 && slot_mapping->numel() == rows &&
+                   slot_mapping->dtype() == WGINFER_DTYPE_I64,
+                   "split_qkv_rope_paged requires one int64 slot per token");
+    CHECK_ARGUMENT(q->isContiguous() && k_cache->isContiguous() && v_cache->isContiguous() &&
+                   packed->isContiguous() && pos_ids->isContiguous() && slot_mapping->isContiguous(),
+                   "split_qkv_rope_paged requires contiguous tensors");
+    if (rows == 0) return;
+#ifdef ENABLE_NVIDIA_API
+    if (q->deviceType() == WGINFER_DEVICE_NVIDIA) {
+        core::context().setDevice(q->deviceType(), q->deviceId());
+        return nvidia::split_qkv_rope_paged(q->data(), k_cache->data(), v_cache->data(), packed->data(),
+                                            reinterpret_cast<const int64_t *>(pos_ids->data()),
+                                            reinterpret_cast<const int64_t *>(slot_mapping->data()),
+                                            q->dtype(), rows, total_slots, q_heads, kv_heads, dim, theta);
+    }
+#endif
+    rope(q, packed->slice(1, 0, q_heads)->contiguous(), pos_ids, theta);
+    auto k_tmp = Tensor::create({rows, kv_heads, dim}, q->dtype(), q->deviceType(), q->deviceId());
+    rope(k_tmp, packed->slice(1, q_heads, q_heads + kv_heads)->contiguous(), pos_ids, theta);
+    const auto *slots = reinterpret_cast<const int64_t *>(slot_mapping->data());
+    const size_t row_bytes = kv_heads * dim * q->elementSize();
+    const size_t packed_stride = (q_heads + 2 * kv_heads) * dim * q->elementSize();
+    const size_t v_offset = (q_heads + kv_heads) * dim * q->elementSize();
+    auto *k_dst_base = k_cache->data();
+    auto *v_dst_base = v_cache->data();
+    const auto *k_src_base = k_tmp->data();
+    const auto *packed_base = packed->data();
+    for (size_t t = 0; t < rows; ++t) {
+        const int64_t slot = slots[t];
+        CHECK_ARGUMENT(slot >= 0 && static_cast<size_t>(slot) < total_slots,
+                       "split_qkv_rope_paged: slot out of range");
+        std::memcpy(k_dst_base + static_cast<size_t>(slot) * row_bytes, k_src_base + t * row_bytes, row_bytes);
+        std::memcpy(v_dst_base + static_cast<size_t>(slot) * row_bytes,
+                    packed_base + t * packed_stride + v_offset, row_bytes);
+    }
 }
 } // namespace wginfer::ops
