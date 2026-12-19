@@ -8,17 +8,17 @@
 
 - **跨平台 C++ 推理运行时**：统一的设备运行时抽象、张量/存储管理、推理工作区复用与前向调度，支持 `CPU`、`NVIDIA CUDA` 与 `MetaX`。
 - **双主力模型家族深度优化（纯文本主链 + `Qwen3.5` 原生多模态）**：
-  - **`Qwen2`（以 `DeepSeek-R1-Distill-Qwen-1.5B` 验证）**：完整 C++ 推理主链、单请求 **Paged KV Cache**、自研 Tensor Core **FlashAttention Prefill**（`dh=64/128`）、**Paged Split-KV Flash-Decoding**、**Persistent CUDA Graph Decode**，以及 greedy / top-k / top-p / temperature 采样与 `Transformers` token 对齐。
+  - **`Qwen2`（以 `DeepSeek-R1-Distill-Qwen-1.5B` 验证）**：完整 C++ 推理主链、多请求**共享 Paged KV Cache 池**、**Ragged/Mixed 批处理前向（`infer_batch`，保留 `B=1` Persistent CUDA Graph 极速路径）**、**Iteration-level Continuous Batching 调度器（Chunked Prefill + KV 水位准入 + LIFO Recompute 抢占）**、自研 Tensor Core **FlashAttention Prefill**（`dh=64/128`）、**Batched Paged Split-KV Flash-Decoding** 与融合 **Paged KV Scatter RoPE**，以及 greedy / top-k / top-p / temperature 采样与 `Transformers` token 对齐。
   - **`Qwen3.5`（支持纯文本 `Qwen3.5-2B` / `Qwen3.5-4B` 与原生多模态 `Qwen3.5-2B`）**：原生支持 `Gated DeltaNet (linear_attention)` 与 `Full Attention (dh=256, partial RoPE)` 混合架构；自研 24 层 C++/CUDA ViT（SM89 Tensor Core `16×64` 变长 FlashAttention + PatchMerger + GPU Embed Scatter）与 **3D interleaved M-RoPE / `rope_delta` Persistent CUDA Graph Decode**，支持单图、多图与视频推理（保留 `load_vision=False` 纯文本模式，自动跳过 `mtp` 权重）；自研 **Chunked Tensor Core GDN Prefill**、融合 **GDN Decode**（`conv1d + QK-L2Norm + 递推状态更新 + Gated RMSNorm`）、4-warp `cp.async` Tensor Core **FlashAttention (`dh=256`)**、融合 **Decode GEMV 算子族**（`gate+up+SwiGLU` / `proj+Add+RMSNorm` / 单阶段 `lm_head+argmax`），Persistent CUDA Graph 将 Decode 单步内核启动数由 `252` 压减至 `134`。
 - **SM89 实测达到工业级引擎水平**：在 **RTX 4060 Laptop（SM 8.9, BF16, concurrency=1）** 上，Decode 端到端有效显存带宽利用率达 **91.9%–94.2%**（硬件理论峰值 `256.03 GB/s`）；在 `1k/1k`、`1k/8k`、`8k/1k` 三个典型场景下，`Qwen3.5-2B` 全面超越 `SGLang 0.5.23`（3-0 领先）并相比 `Hugging Face Transformers` 获得 **2.39x–2.40x** 加速，`DeepSeek-R1-Distill-Qwen-1.5B` 吞吐、TPOT 与 P99 ITL 均超越或追平 `SGLang 0.5.23` 并相比 `Transformers` 获得 **1.80x–2.08x** 加速。
-- **工程与服务生态**：内置高精度 token 对齐测试、多模态 L2 数值对齐与 SGLang 官方套件（`gsm8k` / `mmmu`）L4 精度验证、C++ 单元测试（CTest）、Serving 风格延迟/吞吐基准脚本（`E2EL / TTFT / TPOT / P99 ITL`）以及 OpenAI 兼容多模态聊天服务（`/v1/chat/completions` + `/v1/models`）与 CLI / Web 客户端。
+- **工程与服务生态**：内置高精度 token 对齐测试、多模态 L2 数值对齐与 SGLang 官方套件（`gsm8k` / `mmmu`）L4 精度验证、C++ 单元测试（CTest）、Serving 风格延迟/吞吐基准脚本（`E2EL / TTFT / TPOT / P99 ITL`）以及 OpenAI 兼容多模态聊天服务（`/v1/chat/completions` + `/v1/models` + `/v1/engine/stats`，`Qwen2` 默认支持多用户异步并发 SSE 流式输出）与 CLI / Web 客户端。
 
 ### 多模态能力与服务范围
 
 - **原生 C++/CUDA 视觉路径**：完整实现 24 层 Qwen3.5 ViT（PatchEmbed、2D Vision RoPE、SM89 Tensor Core `16×64` 变长 FlashAttention、2×2 PatchMerger、GPU Embed Scatter）、3D interleaved M-RoPE 索引以及基于 `rope_delta` 的 Persistent CUDA Graph Decode。
 - **支持输入模态**：单图、多图及视频（帧列表、numpy `[T, H, W, 3]` 或 `GIF / WebP / APNG` 动图）。
 - **OpenAI 兼容多模态服务（[`app/chat_server.py`](app/chat_server.py)）**：
-  - 提供 `POST /v1/chat/completions`（流式 / 非流式，支持 `temperature=0.0` 自动映射为 greedy、`chat_template_kwargs`）与 `GET /v1/models`。
+  - 提供 `POST /v1/chat/completions`（流式 / 非流式，支持 `temperature=0.0` 自动映射为 greedy、`chat_template_kwargs`）、`GET /v1/models` 与 `GET /v1/engine/stats`；`Qwen2` 默认启用多用户 Continuous Batching（异步并发 SSE 流式输出、断连自动回收 KV 页）。
   - 支持 `image_url`（`data:` base64 / `file://` / 本地路径 / `http(s)`）、`image`、`video`、`video_url`；对纯文本模型发送多模态请求会返回 HTTP `400`。
   - 默认 `--max-image-pixels 1003520` 对超大分辨率图像按总像素等比限幅，避免在 8 GiB 显存上 OOM（设为 `0` 可关闭）。
 
@@ -174,6 +174,32 @@ PYTHONPATH=python python test/benchmark_multimodal.py --backend-only sglang --de
 PYTHONPATH=python python test/benchmark_multimodal.py --backend-only hf --device nvidia --model ~/models/Qwen3.5-2B --osl 128 --warmup 1 --repeat 3 --ignore-eos --include-preprocess
 ```
 
+#### 1.3 多用户并发吞吐（Qwen2 Continuous Batching）
+
+- **测试配置**：`DeepSeek-R1-Distill-Qwen-1.5B`（BF16）、`ISL=256, OSL=128`、Greedy（`top_k=1, top_p=1.0, temperature=1.0, ignore_eos=True`）、`kv_page_size=16, kv_pool_pages=2048`（`896.0 MiB` 共享 KV 池）、`max_batch_size=32, max_num_batched_tokens=1024, chunked_prefill_size=512`。
+- **硬件状态**：`NVIDIA GeForce RTX 4060 Laptop GPU` 实测运行于 **`P0 @ 8001 MHz`**（加载后显存 `4515/8188 MiB`、`47°C`，压测结束 `4617/8188 MiB`、`61°C`）。
+
+| Concurrency | Output (tok/s) | Speedup vs C=1 | Wall (ms) | Mean TTFT (ms) | P95 TTFT (ms) | Mean TPOT (ms) | P95 TPOT (ms) | Peak BS | Preemptions |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 72.00 | 1.00x | 1777.8 | 29.2 | 29.2 | 13.77 | 13.77 | 1 | 0 |
+| 2 | 137.20 | 1.91x | 1865.9 | 53.9 | 53.9 | 14.26 | 14.26 | 2 | 0 |
+| 4 | 264.58 | 3.67x | 1935.1 | 108.1 | 108.1 | 14.38 | 14.38 | 4 | 0 |
+| 8 | 477.24 | 6.63x | 2145.7 | 163.5 | 230.6 | 15.45 | 15.85 | 8 | 0 |
+| 16 | 845.82 | 11.75x | 2421.3 | 296.7 | 462.9 | 16.46 | 17.77 | 16 | 0 |
+| 32 | 1310.83 | 18.21x | 3124.7 | 540.7 | 930.1 | 19.81 | 22.75 | 32 | 0 |
+
+> 说明：
+> 1. `C=1` 自动走 `B=1` Persistent CUDA Graph 极速路径（维持单并发 DRAM 带宽峰值水平）；`C>=2` 通过 batched GEMM + `split_qkv_rope_paged` + `batched_paged_decode_attention` + Chunked Prefill 扩展聚合吞吐，在 `C=32` 时达到 **`1310.83 tok/s`（`18.21x`）** 且 `0` 次抢占。
+> 2. 全部并发度均通过重复 prompt 批次隔离校验（`32` 个 token 逐位一致，无跨请求串扰）与零 KV 页泄漏检查（`free_pages == total_pages`）。
+
+复现命令：
+
+```bash
+PYTHONPATH=python python test/benchmark_continuous_batching.py \
+  --model ~/models/DeepSeek-R1-Distill-Qwen-1.5B --device nvidia \
+  --isl 256 --osl 128 --concurrencies 1 2 4 8 16 32
+```
+
 ### 2. 精度验证（任务级）
 
 直接使用环境内安装的 **`SGLang 0.5.23` 官方评测套件**（`python -m sglang.test.run_eval`）通过 OpenAI `/v1/chat/completions` 接口，按**纯文本**与**带视觉**分开对 `wGInfer` 与 `SGLang 0.5.23` 进行同口径任务级精度验证（`Qwen3.5-2B`, BF16）：
@@ -220,12 +246,12 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 python -m sglang.test.run_eval --base-url
 | 自动化测试体系 | P0 | ✅ | CTest / Runtime / 算子单测 / Paged Attention / 模型对齐测试完备 |
 | Memory reuse / workspace | P0 | ✅ | Qwen2 / Qwen3.5 静态 workspace 复用 + Persistent CUDA Graph |
 | Benchmark / CLI / Web / Chat Server | P1 | ✅ | 离线基准脚本、OpenAI 兼容多模态聊天服务（`/v1/models`）、Web 与 CLI 已具备 |
-| Paged Attention | P2 | △ | 单请求 Paged KV Cache 与 Paged Flash-Decoding 已落地，多请求块调度待服务引擎接入 |
-| Engine / Scheduler abstraction | P1 | ❌ | 后续可对齐 `vLLM` / `SGLang` 风格的请求调度与执行引擎 |
-| Request state management | P1 | ❌ | 需要为多请求并发、暂停 / 恢复、流式输出维护统一状态 |
-| Continuous batching | P1 | ❌ | 服务化高并发吞吐的核心能力 |
-| Chunked prefill | P1 | ❌ | 长上下文与并发请求下的显存与 TTFT 优化点 |
-| 多用户 Async 服务 | P1 | ❌ | 后续服务引擎能力建设的一部分 |
+| Paged Attention | P2 | △ | `Qwen2` 已实现共享多请求 `KVPagePool`、原子跨请求块预留与 Batched Paged Flash-Decoding（`Qwen3.5` Phase 2 待接入） |
+| Engine / Scheduler abstraction | P1 | △ | `ContinuousBatchingEngine` 已在 `Qwen2` 落地（迭代级调度、Chunked Prefill、KV 水位准入、LIFO 抢占）；`Qwen3.5` Phase 2 待接入 |
+| Request state management | P1 | △ | `RequestHandle` 同步/异步流式状态、请求取消与断连 KV 回收已在 `Qwen2` 落地 |
+| Continuous batching | P1 | △ | `Qwen2` 端到端多用户 Continuous Batching 已落地；`Qwen3.5` Phase 2 待接入 |
+| Chunked prefill | P1 | △ | `Qwen2` 分块 Prefill + Decode 混合批处理已落地；`Qwen3.5` Phase 2 待接入 |
+| 多用户 Async 服务 | P1 | △ | `app/chat_server.py` 已支持 `Qwen2` 异步多用户并发 SSE 流式输出、断连回收与 `/v1/engine/stats`；`Qwen3.5` 暂保留串行锁（Phase 2 接入） |
 | Prefix cache / prompt reuse | P2 | ❌ | 适合在服务层引入，提高重复 prompt 吞吐与时延 |
 | Quantized inference runtime support | P2 | ❌ | 后续支持权重量化加载、管理与量化推理路径 |
 
@@ -235,10 +261,10 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 python -m sglang.test.run_eval --base-url
 |---|---|:---:|---|
 | Embedding / Linear / Add / Argmax | P0 | ✅ | CPU / NVIDIA / MetaX 基础算子完备（NVIDIA 稠密矩阵复用 cuBLASLt） |
 | RMSNorm / RoPE / SwiGLU | P0 | ✅ | 已覆盖 `Qwen2` 与 `Qwen3.5`（含 partial 3D interleaved M-RoPE）主路径 |
-| Self-Attention / GQA | P0 | ✅ | Tensor Core FlashAttention Prefill & Split-KV / Paged Flash-Decoding |
+| Self-Attention / GQA | P0 | ✅ | Tensor Core FlashAttention Prefill、Split-KV / Batched Paged Flash-Decoding（`batched_paged_decode_attention`）与融合 Paged KV Scatter RoPE（`split_qkv_rope_paged`） |
 | Qwen3.5 相关算子 | P0 | ✅ | Causal Conv1D / Chunked GDN Prefill / 融合 GDN Decode / Gated RMSNorm / ViT Tensor Core FlashAttention / PatchMerger / Embed Scatter |
 | 更高阶 Fused Ops | P1 | ✅ | Decode 阶段融合 GEMV（SwiGLU / Add+RMSNorm / 1-stage Argmax）与线性注意力融合已落地 |
-| CUDA Kernel 持续优化 | P1 | △ | SM89 单并发已达 91.9%–94.2% DRAM 峰值；多并发批处理及 `dh=256` Prefill 寄存器压力仍可继续优化 |
+| CUDA Kernel 持续优化 | P1 | △ | SM89 单并发已达 91.9%–94.2% DRAM 峰值，`Qwen2` 多并发 Batched Paged Decode / Scatter RoPE 已落地；后续可继续探索多 batch CUDA Graph Capture、`Qwen3.5` 批处理内核及 `dh=256` Prefill 寄存器压力优化 |
 | Quantization format support | P1 | △ | 已接入第一版离线量化模块 |
 | Quantized linear kernels | P1 | ❌ | 建议优先补齐 `W4A16` / `INT8` / `FP8` Decode GEMV，突破 BF16 带宽瓶颈 |
 | Quantized inference operators | P2 | ❌ | 后续让量化权重直接参与计算 |
@@ -252,11 +278,13 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 python -m sglang.test.run_eval --base-url
 | `Qwen2` | Transformers 对齐 | P0 | ✅ | 与 Hugging Face Transformers 严格对齐输出 token |
 | `Qwen2` | KV Cache Decode（Paged） | P0 | ✅ | Paged KV Cache + Paged Flash-Decoding + CUDA Graph |
 | `Qwen2` | SM89 性能优化 | P1 | ✅ | `1k/1k`、`1k/8k`、`8k/1k` 吞吐全面追平/超越 `SGLang` |
+| `Qwen2` | Continuous Batching（Ragged / Mixed 批处理） | P1 | ✅ | `infer_batch` + 共享 Paged KV 池 + Chunked Prefill + 多用户异步服务（保留 `B=1` CUDA Graph 快路径） |
 | `Qwen3.5` | Config 解析与层类型识别 | P0 | ✅ | `linear_attention` / `full_attention` 混合结构，按需/可选加载 `vision`（`load_vision=False`），自动跳过 `mtp` |
 | `Qwen3.5` | C++ 主推理链路与对齐 | P0 | ✅ | 全 C++ 后端 + CUDA Graph，`Qwen3.5-2B/4B` 多步 greedy 与 HF 严格对齐 |
 | `Qwen3.5` | Cache / 状态管理 | P0 | ✅ | full-attention KV cache 与 linear-attention conv/recurrent state 管理 |
 | `Qwen3.5` | SM89 性能优化 | P1 | ✅ | `1k/1k`、`1k/8k`、`8k/1k` 全部指标 3-0 超越 `SGLang 0.5.23` |
 | `Qwen3.5` | 多模态支持（图像 / 多图 / 视频） | P1 | ✅ | 原生 C++/CUDA ViT + Tensor Core FlashAttention + 3D M-RoPE + OpenAI 服务，完成 L2 对齐与 L4 `gsm8k`/`mmmu` 评测 |
+| `Qwen3.5` | Continuous Batching（Phase 2） | P1 | ❌ | 待支持 GDN 状态池化 + Full-Attn Paged KV 池 + 多模态并发调度 |
 | `Qwen3.5` | 量化推理支持 | P2 | ❌ | 后续接入 W4A16 / FP8 等量化权重推理路径 |
 
 ---
@@ -393,6 +421,15 @@ PYTHONPATH=python python test/test_infer.py --model-type qwen3_5 --device nvidia
 PYTHONPATH=python python test/test_multimodal_infer.py --device nvidia --model ~/models/Qwen3.5-2B --test
 ```
 
+### Continuous Batching 自动化测试
+
+```bash
+PYTHONPATH=python python test/test_qwen2_batch.py
+PYTHONPATH=python python test/test_continuous_batching.py
+PYTHONPATH=python python test/test_chat_server_concurrency.py
+PYTHONPATH=python python test/test_suite.py
+```
+
 ## Web Demo
 
 先安装服务端依赖：
@@ -401,10 +438,18 @@ PYTHONPATH=python python test/test_multimodal_infer.py --device nvidia --model ~
 python -m pip install fastapi uvicorn
 ```
 
-启动本地聊天服务：
+启动本地聊天服务（`Qwen2` 默认启用多用户 Continuous Batching 与异步并发 SSE 流式输出，可通过 `GET /v1/engine/stats` 查看实时 KV 池与批处理统计）：
 
 ```bash
 PYTHONPATH=python python app/chat_server.py --model-type qwen2 --device nvidia --model ~/models/DeepSeek-R1-Distill-Qwen-1.5B
+
+# 可选 Continuous Batching 调优参数：
+#   --kv-page-size <int>             KV cache 页大小（token 数）
+#   --kv-pool-pages <int>            共享 KV 池总页数（0 表示自动）
+#   --max-batch-size <int>           单步最大并发请求数（默认 32）
+#   --max-num-batched-tokens <int>   单步最大调度 token 数（默认 1024）
+#   --chunked-prefill-size <int>     Chunked Prefill 单步分块上限（默认 512）
+#   --disable-continuous-batching    关闭 Continuous Batching 调度器
 ```
 
 然后在浏览器中打开：
