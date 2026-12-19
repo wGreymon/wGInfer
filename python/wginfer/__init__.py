@@ -4,13 +4,14 @@ from . import core
 
 __all__ = [
     "core",
+    "engine",
     "models",
 ]
 
 
 def __getattr__(name: str):
-    if name == "models":
-        module = importlib.import_module(".models", __name__)
+    if name in ("models", "engine"):
+        module = importlib.import_module(f".{name}", __name__)
         globals()[name] = module
         return module
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
