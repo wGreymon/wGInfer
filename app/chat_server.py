@@ -1,5 +1,7 @@
 import argparse
+import asyncio
 import base64
+from contextlib import asynccontextmanager
 import io
 import json
 import sys
@@ -9,7 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence
+from typing import Any, AsyncIterator, Dict, Iterable, List, Literal, Optional, Sequence
 
 import numpy as np
 from PIL import Image, ImageSequence
@@ -33,8 +35,48 @@ if str(PYTHON_SRC) not in sys.path:
     sys.path.insert(0, str(PYTHON_SRC))
 
 import wginfer
+from wginfer.engine import ContinuousBatchingEngine, EngineConfig, SamplingParams
 
 UI_HTML_PATH = Path(__file__).with_name("chat_web.html")
+_SENTINEL = object()
+
+
+class _IncrementalDecoder:
+    def __init__(self, tokenizer: Any):
+        self._tokenizer = tokenizer
+        self._prefix_ids: List[int] = []
+        self._pending_ids: List[int] = []
+        self._prefix_text = ""
+
+    def push(self, token_id: int) -> str:
+        self._pending_ids.append(int(token_id))
+        window_text = self._tokenizer.decode(
+            self._prefix_ids + self._pending_ids, skip_special_tokens=True
+        )
+        if window_text.endswith("\ufffd"):
+            return ""
+        if window_text.startswith(self._prefix_text):
+            delta = window_text[len(self._prefix_text) :]
+        else:
+            # Fallback for rare decode normalization mismatch.
+            delta = self._tokenizer.decode(self._pending_ids, skip_special_tokens=True)
+        self._prefix_ids = (self._prefix_ids + self._pending_ids)[-4:]
+        self._pending_ids.clear()
+        self._prefix_text = self._tokenizer.decode(self._prefix_ids, skip_special_tokens=True)
+        return delta
+
+    def flush(self) -> str:
+        if not self._pending_ids:
+            return ""
+        window_text = self._tokenizer.decode(
+            self._prefix_ids + self._pending_ids, skip_special_tokens=True
+        )
+        if window_text.startswith(self._prefix_text):
+            delta = window_text[len(self._prefix_text) :]
+        else:
+            delta = self._tokenizer.decode(self._pending_ids, skip_special_tokens=True)
+        self._pending_ids.clear()
+        return delta
 
 
 class ChatMessage(BaseModel):
@@ -234,13 +276,32 @@ def normalize_multimodal_messages(
 
 
 class ChatEngine:
-    def __init__(self, model_path: str, device: str, model_type: str, max_image_pixels: int = 1003520):
+    def __init__(
+        self,
+        model_path: str,
+        device: str,
+        model_type: str,
+        max_image_pixels: int = 1003520,
+        *,
+        kv_page_size: Optional[int] = None,
+        kv_pool_pages: int = 0,
+        max_batch_size: int = 32,
+        max_num_batched_tokens: int = 1024,
+        chunked_prefill_size: int = 512,
+        enable_continuous_batching: bool = True,
+    ):
         self.model_path = model_path
         self.device_name = device
         self.model_type = model_type
         self.max_image_pixels = max(0, int(max_image_pixels))
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        self.model = wginfer.models.create_model(model_type, model_path, wginfer_device(device))
+        model_kwargs: Dict[str, Any] = {}
+        if model_type == "qwen2":
+            model_kwargs["kv_page_size"] = kv_page_size
+            model_kwargs["kv_pool_pages"] = kv_pool_pages
+        self.model = wginfer.models.create_model(
+            model_type, model_path, wginfer_device(device), **model_kwargs
+        )
         if hasattr(self.model, "load_weights"):
             self.model.load_weights()
         self.processor = None
@@ -251,6 +312,34 @@ class ChatEngine:
             ):
                 self.processor.image_processor.size["longest_edge"] = self.max_image_pixels
         self._infer_lock = threading.Lock()
+        self._scheduler: Optional[ContinuousBatchingEngine] = None
+        if (
+            enable_continuous_batching
+            and model_type == "qwen2"
+            and hasattr(self.model, "infer_batch")
+        ):
+            self._scheduler = ContinuousBatchingEngine(
+                self.model,
+                EngineConfig(
+                    max_batch_size=max_batch_size,
+                    max_num_batched_tokens=max_num_batched_tokens,
+                    chunked_prefill_size=chunked_prefill_size,
+                ),
+            )
+            self._scheduler.start()
+
+    def close(self) -> None:
+        scheduler = getattr(self, "_scheduler", None)
+        if scheduler is not None:
+            scheduler.stop()
+
+    def engine_stats(self) -> Dict[str, Any]:
+        scheduler = getattr(self, "_scheduler", None)
+        if scheduler is None:
+            return {"continuous_batching": False}
+        data = dict(scheduler.stats())
+        data["continuous_batching"] = True
+        return data
 
     def supports_multimodal(self) -> bool:
         return (
@@ -324,29 +413,12 @@ class ChatEngine:
         max_new_tokens: int,
     ) -> Iterable[Dict[str, Any]]:
         generated_ids: List[int] = []
-        prefix_ids: List[int] = []
-        pending_ids: List[int] = []
-        prefix_text = ""
+        decoder = _IncrementalDecoder(self.tokenizer)
 
         for token_id in token_iter:
             tid = int(token_id)
             generated_ids.append(tid)
-            pending_ids.append(tid)
-
-            window_text = self.tokenizer.decode(prefix_ids + pending_ids, skip_special_tokens=True)
-            if window_text.endswith("\ufffd"):
-                continue
-
-            if window_text.startswith(prefix_text):
-                delta = window_text[len(prefix_text):]
-            else:
-                # Fallback for rare decode normalization mismatch.
-                delta = self.tokenizer.decode(pending_ids, skip_special_tokens=True)
-
-            prefix_ids = (prefix_ids + pending_ids)[-4:]
-            pending_ids.clear()
-            prefix_text = self.tokenizer.decode(prefix_ids, skip_special_tokens=True)
-
+            delta = decoder.push(tid)
             if delta:
                 yield {
                     "delta": delta,
@@ -354,18 +426,13 @@ class ChatEngine:
                     "completion_tokens": len(generated_ids),
                 }
 
-        if pending_ids:
-            window_text = self.tokenizer.decode(prefix_ids + pending_ids, skip_special_tokens=True)
-            if window_text.startswith(prefix_text):
-                delta = window_text[len(prefix_text):]
-            else:
-                delta = self.tokenizer.decode(pending_ids, skip_special_tokens=True)
-            if delta:
-                yield {
-                    "delta": delta,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": len(generated_ids),
-                }
+        tail = decoder.flush()
+        if tail:
+            yield {
+                "delta": tail,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": len(generated_ids),
+            }
 
         yield {
             "delta": "",
@@ -385,6 +452,27 @@ class ChatEngine:
         is_multimodal: bool = False,
         chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        scheduler = getattr(self, "_scheduler", None)
+        if scheduler is not None and not is_multimodal:
+            input_ids = self._build_inputs(messages, chat_template_kwargs=chat_template_kwargs)
+            handle = scheduler.submit(
+                input_ids,
+                SamplingParams(
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                ),
+            )
+            res = handle.result()
+            completion_text = self.tokenizer.decode(res.generated_ids, skip_special_tokens=True)
+            return {
+                "text": completion_text,
+                "prompt_tokens": res.prompt_tokens,
+                "completion_tokens": res.completion_tokens,
+                "finish_reason": res.finish_reason,
+            }
+
         with self._infer_lock:
             if is_multimodal:
                 mm_inputs = self._build_multimodal_inputs(
@@ -429,6 +517,48 @@ class ChatEngine:
             "finish_reason": self._finish_reason(completion_ids, max_new_tokens),
         }
 
+    async def agenerate(
+        self,
+        messages: List[Dict[str, Any]],
+        max_new_tokens: int,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        *,
+        is_multimodal: bool = False,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        scheduler = getattr(self, "_scheduler", None)
+        if scheduler is not None and not is_multimodal:
+            input_ids = self._build_inputs(messages, chat_template_kwargs=chat_template_kwargs)
+            handle = scheduler.submit(
+                input_ids,
+                SamplingParams(
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                ),
+            )
+            res = await handle.aresult()
+            completion_text = self.tokenizer.decode(res.generated_ids, skip_special_tokens=True)
+            return {
+                "text": completion_text,
+                "prompt_tokens": res.prompt_tokens,
+                "completion_tokens": res.completion_tokens,
+                "finish_reason": res.finish_reason,
+            }
+        return await asyncio.to_thread(
+            self.generate,
+            messages,
+            max_new_tokens,
+            top_k,
+            top_p,
+            temperature,
+            is_multimodal=is_multimodal,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+
     def stream_generate(
         self,
         messages: List[Dict[str, Any]],
@@ -440,6 +570,52 @@ class ChatEngine:
         is_multimodal: bool = False,
         chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Iterable[Dict[str, Any]]:
+        scheduler = getattr(self, "_scheduler", None)
+        if scheduler is not None and not is_multimodal:
+            input_ids = self._build_inputs(messages, chat_template_kwargs=chat_template_kwargs)
+            handle = scheduler.submit(
+                input_ids,
+                SamplingParams(
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                ),
+            )
+            prompt_tokens = len(input_ids)
+            comp_tokens = 0
+            finish_reason = "stop"
+            decoder = _IncrementalDecoder(self.tokenizer)
+            try:
+                for item in handle:
+                    if item.token_id is not None:
+                        comp_tokens = item.completion_tokens
+                        delta = decoder.push(item.token_id)
+                        if delta:
+                            yield {
+                                "delta": delta,
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": comp_tokens,
+                            }
+                    if item.finish_reason is not None:
+                        finish_reason = item.finish_reason
+                tail = decoder.flush()
+                if tail:
+                    yield {
+                        "delta": tail,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": comp_tokens,
+                    }
+                yield {
+                    "delta": "",
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": comp_tokens,
+                    "finish_reason": finish_reason,
+                }
+            finally:
+                handle.cancel()
+            return
+
         with self._infer_lock:
             if is_multimodal:
                 mm_inputs = self._build_multimodal_inputs(
@@ -480,9 +656,94 @@ class ChatEngine:
                 token_iter, prompt_tokens=prompt_tokens, max_new_tokens=max_new_tokens
             )
 
+    async def astream_generate(
+        self,
+        messages: List[Dict[str, Any]],
+        max_new_tokens: int,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        *,
+        is_multimodal: bool = False,
+        chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        scheduler = getattr(self, "_scheduler", None)
+        if scheduler is not None and not is_multimodal:
+            input_ids = self._build_inputs(messages, chat_template_kwargs=chat_template_kwargs)
+            handle = scheduler.submit(
+                input_ids,
+                SamplingParams(
+                    max_new_tokens=max_new_tokens,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                ),
+            )
+            prompt_tokens = len(input_ids)
+            comp_tokens = 0
+            finish_reason = "stop"
+            decoder = _IncrementalDecoder(self.tokenizer)
+            try:
+                async for item in handle.aiter():
+                    if item.token_id is not None:
+                        comp_tokens = item.completion_tokens
+                        delta = decoder.push(item.token_id)
+                        if delta:
+                            yield {
+                                "delta": delta,
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": comp_tokens,
+                            }
+                    if item.finish_reason is not None:
+                        finish_reason = item.finish_reason
+                tail = decoder.flush()
+                if tail:
+                    yield {
+                        "delta": tail,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": comp_tokens,
+                    }
+                yield {
+                    "delta": "",
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": comp_tokens,
+                    "finish_reason": finish_reason,
+                }
+            finally:
+                handle.cancel()
+            return
+
+        gen = self.stream_generate(
+            messages=messages,
+            max_new_tokens=max_new_tokens,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            is_multimodal=is_multimodal,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+        it = iter(gen)
+        try:
+            while True:
+                item = await asyncio.to_thread(next, it, _SENTINEL)
+                if item is _SENTINEL:
+                    return
+                yield item  # type: ignore[misc]
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
+
 
 def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
-    app = FastAPI(title="wGInfer Chat Server", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if hasattr(engine, "close"):
+                engine.close()
+
+    app = FastAPI(title="wGInfer Chat Server", version="0.2.0", lifespan=lifespan)
 
     @app.get("/")
     def chat_web() -> Any:
@@ -501,6 +762,12 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
     def health() -> Dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/v1/engine/stats")
+    def engine_stats() -> Dict[str, Any]:
+        if hasattr(engine, "engine_stats"):
+            return engine.engine_stats()
+        return {"continuous_batching": False}
+
     @app.get("/v1/models")
     def list_models() -> Dict[str, Any]:
         return {
@@ -515,7 +782,7 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
         }
 
     @app.post("/v1/chat/completions")
-    def chat_completions(payload: ChatCompletionRequest) -> Any:
+    async def chat_completions(payload: ChatCompletionRequest) -> Any:
         is_mm = has_multimodal_content(payload.messages)
         if is_mm:
             if not engine.supports_multimodal():
@@ -547,7 +814,7 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
 
         if not payload.stream:
             try:
-                result = engine.generate(
+                result = await engine.agenerate(
                     messages=messages,
                     max_new_tokens=max_new_tokens,
                     top_k=top_k,
@@ -578,7 +845,7 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
             }
             return JSONResponse(response_obj)
 
-        def stream_iter():
+        async def stream_iter():
             first_chunk = {
                 "id": completion_id,
                 "object": "chat.completion.chunk",
@@ -589,7 +856,7 @@ def create_app(engine: ChatEngine, served_model_name: str) -> FastAPI:
             yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
 
             final_info = None
-            for item in engine.stream_generate(
+            async for item in engine.astream_generate(
                 messages=messages,
                 max_new_tokens=max_new_tokens,
                 top_k=top_k,
@@ -659,6 +926,12 @@ def parse_args():
     parser.add_argument("--port", default=8000, type=int)
     parser.add_argument("--served-model-name", default=None, type=str)
     parser.add_argument("--max-image-pixels", default=1003520, type=int, help="Cap input image pixel count (0 disables cap)")
+    parser.add_argument("--kv-page-size", default=None, type=int, help="KV cache page size in tokens (Qwen2)")
+    parser.add_argument("--kv-pool-pages", default=0, type=int, help="Total shared KV pool pages (0 = auto)")
+    parser.add_argument("--max-batch-size", default=32, type=int, help="Max concurrent requests in one batch")
+    parser.add_argument("--max-num-batched-tokens", default=1024, type=int, help="Max tokens scheduled per iteration")
+    parser.add_argument("--chunked-prefill-size", default=512, type=int, help="Max prompt tokens per chunked prefill step")
+    parser.add_argument("--disable-continuous-batching", action="store_true", help="Disable continuous batching scheduler")
     return parser.parse_args()
 
 
@@ -670,6 +943,12 @@ def main():
         device=args.device,
         model_type=args.model_type,
         max_image_pixels=args.max_image_pixels,
+        kv_page_size=args.kv_page_size,
+        kv_pool_pages=args.kv_pool_pages,
+        max_batch_size=args.max_batch_size,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        chunked_prefill_size=args.chunked_prefill_size,
+        enable_continuous_batching=not args.disable_continuous_batching,
     )
     app = create_app(engine, served_model_name=served_model_name)
 
